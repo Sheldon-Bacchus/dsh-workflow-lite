@@ -7,19 +7,28 @@
  * @module @xiaoso/dsh-workflow-lite/client/ui/StepCard
  */
 
-import React from 'react'
-import type { NodePorts, PortBindings, PortSpec } from '../../shared/types.ts'
+import { Handle, Position } from '@xyflow/react'
+import type React from 'react'
+import { deriveNodeState, getNodeStateMeta, type NodeState } from '../../shared/nodeStates.ts'
+import type { NodeData, NodePorts, NodeRuntime, PortBindings } from '../../shared/types.ts'
+import css from './canvas.module.css'
+import { cx } from './primitives.tsx'
 
 export interface StepCardPortsProps {
   ports?: NodePorts
   bindings?: PortBindings
+  withHandles?: boolean
 }
 
 /**
  * 步骤卡片上的端口区块（画布节点内紧凑展示）。
  * 保持紧凑布局与设计令牌，老节点无 ports 时返回 null。
  */
-export function StepCardPorts({ ports, bindings }: StepCardPortsProps): React.JSX.Element | null {
+export function StepCardPorts({
+  ports,
+  bindings,
+  withHandles,
+}: StepCardPortsProps): React.JSX.Element | null {
   if (!ports) return null
   const inputs = ports.inputs ?? []
   const outputs = ports.outputs ?? []
@@ -64,9 +73,23 @@ export function StepCardPorts({ ports, bindings }: StepCardPortsProps): React.JS
                   justifyContent: 'space-between',
                   gap: 4,
                   color: 'var(--wl-text-2)',
+                  position: 'relative',
+                  paddingLeft: withHandles ? 6 : 0,
                 }}
                 title={port.description}
               >
+                {withHandles && (
+                  <Handle
+                    id={`in-port-${port.name}`}
+                    type="target"
+                    position={Position.Left}
+                    className={cx(css.handle, css.handlePort, css.handlePortIn, css.hPortIn)}
+                    data-port-name={port.name}
+                    data-port-type={port.type}
+                    data-tip={`输入端口: ${port.name} (${port.type})`}
+                    title={`输入端口: ${port.name} (${port.type})`}
+                  />
+                )}
                 <span
                   style={{
                     overflow: 'hidden',
@@ -160,6 +183,8 @@ export function StepCardPorts({ ports, bindings }: StepCardPortsProps): React.JS
                 justifyContent: 'space-between',
                 gap: 4,
                 color: 'var(--wl-text-2)',
+                position: 'relative',
+                paddingRight: withHandles ? 6 : 0,
               }}
               title={port.description}
             >
@@ -199,6 +224,18 @@ export function StepCardPorts({ ports, bindings }: StepCardPortsProps): React.JS
               >
                 {port.type}
               </span>
+              {withHandles && (
+                <Handle
+                  id={`out-port-${port.name}`}
+                  type="source"
+                  position={Position.Right}
+                  className={cx(css.handle, css.handlePort, css.handlePortOut, css.hPortOut)}
+                  data-port-name={port.name}
+                  data-port-type={port.type}
+                  data-tip={`输出端口: ${port.name} (${port.type})`}
+                  title={`输出端口: ${port.name} (${port.type})`}
+                />
+              )}
             </div>
           ))}
         </div>
@@ -214,12 +251,34 @@ export interface StepCardProps {
   bindings?: PortBindings
   excerpt?: string
   selected?: boolean
+  /** 节点完整数据（提供时优先用于计算状态）。 */
+  data?: NodeData
+  /** 节点提示词正文（未传 data 时回落）。 */
+  prompt?: string
+  /** 执行运行环境。 */
+  runtime?: NodeRuntime
+  /** 执行入口脚本。 */
+  entry?: string
+  /** 依赖清单。 */
+  requirements?: string[]
+  /** 显式指定状态（覆盖自动派生）。 */
+  state?: NodeState
 }
 
 /**
  * 独立的步骤卡片展示组件。
  */
 export function StepCard(props: StepCardProps): React.JSX.Element {
+  const nodeData: Partial<NodeData> = props.data ?? {
+    prompt: props.prompt ?? props.excerpt,
+    ports: props.ports,
+    runtime: props.runtime,
+    entry: props.entry,
+    requirements: props.requirements,
+  }
+  const state = props.state ?? deriveNodeState(nodeData)
+  const meta = getNodeStateMeta(state)
+
   return (
     <div
       data-testid="wl-step-standalone"
@@ -232,8 +291,45 @@ export function StepCard(props: StepCardProps): React.JSX.Element {
         width: 200,
       }}
     >
-      <div style={{ fontWeight: 600, fontSize: '13px', marginBottom: 4 }}>
-        {props.title || props.id}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          marginBottom: 4,
+        }}
+      >
+        <div
+          style={{
+            fontWeight: 600,
+            fontSize: '13px',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {props.title || props.id}
+        </div>
+        <span
+          data-testid="wl-node-state-badge"
+          data-node-state={state}
+          style={{
+            fontSize: '12px',
+            lineHeight: 1,
+            padding: '2px 6px',
+            borderRadius: 4,
+            fontWeight: 500,
+            color: meta.color,
+            backgroundColor: meta.backgroundColor,
+            border: `1px solid ${meta.borderColor}`,
+            whiteSpace: 'nowrap',
+            flexShrink: 0,
+          }}
+          title={meta.zh}
+        >
+          {meta.label}
+        </span>
       </div>
       {props.excerpt && (
         <div style={{ color: 'var(--wl-text-3)', fontSize: '11px', lineHeight: 1.4 }}>

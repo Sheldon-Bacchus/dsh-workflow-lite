@@ -5,7 +5,7 @@
  * @module @xiaoso/dsh-workflow-lite/client/ui/RunFiles
  */
 
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { isResource } from '../../shared/model.ts'
 import { outputKey, resolveItemPath, rootOf } from '../../shared/outputPaths.ts'
 import {
@@ -15,13 +15,23 @@ import {
   underOutputRoot,
 } from '../../shared/resources.ts'
 import type { ResourceNode, WorkflowDocument } from '../../shared/types.ts'
+import type { Desktop } from '../app/desktop.ts'
 import type { T } from '../i18n.ts'
 import { fileBaseName } from '../model/fileKind.ts'
+import type { WorkflowLiteRpc } from '../rpc.ts'
 import { FileTag } from './FileTag.tsx'
 import css from './files.module.css'
 import { Icon } from './Icon.tsx'
 import { ResourceIcon, resourceSummary } from './Resources.tsx'
+import { ResultPreview } from './ResultPreview.tsx'
 import run from './run.module.css'
+
+/** 从 outputRoot 中解析出可能存在的实例 id（例如 .workflow-lite/runs/<id>/out）。 */
+function extractInstanceId(root?: string): string | undefined {
+  if (!root) return undefined
+  const match = root.match(/\.workflow-lite[\\/]runs[\\/]([^\\/]+)/)
+  return match?.[1]
+}
 
 /**
  * 资源里一个文件 / 文件夹在工作区里的路径（实例的快照里产出根目录已换上实例 id）：
@@ -60,8 +70,14 @@ export function StepResourceList(props: {
   onSelectResource(id: string): void
   onFocusFile(id: string | null): void
   onViewPath(path: string): void
+  rpc?: WorkflowLiteRpc
+  instance?: string
+  desktop?: Desktop
 }): React.JSX.Element {
   const { t, snapshot } = props
+  const [previewPath, setPreviewPath] = useState<string | null>(null)
+  const instanceId = props.instance ?? extractInstanceId(snapshot.settings?.outputRoot)
+
   const linked = useMemo(() => stepResources(snapshot, props.step), [snapshot, props.step])
   // 模型报告产出时可能写完整路径，也可能只写相对产出根目录的那段：两种都算图里有的。
   const known = new Set(
@@ -80,6 +96,9 @@ export function StepResourceList(props: {
 
   const row = (resource: ResourceNode, mode: 'produce' | 'update' | 'read'): React.JSX.Element => {
     const made = (props.made[resource.id] ?? []).filter((value) => value !== null)
+    const fileIdx = resource.data.items.findIndex((item) => item.kind === 'file')
+    const filePath = fileIdx >= 0 ? itemDisplayPath(snapshot, resource, fileIdx) : null
+    const isPreviewing = filePath !== null && previewPath === filePath
     return (
       <li key={`${mode}:${resource.id}`}>
         <button
@@ -87,7 +106,13 @@ export function StepResourceList(props: {
           className={css.row}
           data-testid="wl-run-step-file"
           data-id={resource.id}
-          onClick={() => props.onSelectResource(resource.id)}
+          onClick={() => {
+            if (mode !== 'read' && filePath !== null) {
+              setPreviewPath(previewPath === filePath ? null : filePath)
+            } else {
+              props.onSelectResource(resource.id)
+            }
+          }}
           onPointerEnter={() => props.onFocusFile(resource.id)}
           onPointerLeave={() => props.onFocusFile(null)}
           onFocus={() => props.onFocusFile(resource.id)}
@@ -107,9 +132,27 @@ export function StepResourceList(props: {
             {mode !== 'read' && made.length > 0 && (
               <Made t={t} made={made.every((value) => value === true)} />
             )}
-            <Icon name="chevronRight" size={13} />
+            {mode !== 'read' && filePath !== null ? (
+              <Icon name={isPreviewing ? 'chevronDown' : 'eye'} size={13} />
+            ) : (
+              <Icon name="chevronRight" size={13} />
+            )}
           </span>
         </button>
+        {isPreviewing && filePath !== null && (
+          <div style={{ marginTop: 6, marginBottom: 8 }}>
+            <ResultPreview
+              t={t}
+              path={filePath}
+              target={{ node: resource.id, item: fileIdx }}
+              rpc={props.rpc}
+              instance={instanceId}
+              desktop={props.desktop}
+              onOpenViewer={() => props.onViewPath(filePath)}
+              onClose={() => setPreviewPath(null)}
+            />
+          </div>
+        )}
       </li>
     )
   }
@@ -134,25 +177,41 @@ export function StepResourceList(props: {
           </p>
           <ul className={css.list}>
             {linked.writes.map((write) => row(write.resource, write.update ? 'update' : 'produce'))}
-            {extra.map((path) => (
-              <li key={`extra:${path}`}>
-                <button
-                  type="button"
-                  className={css.row}
-                  data-tip={t('run.outputsReported')}
-                  onClick={() => props.onViewPath(path)}
-                >
-                  <FileTag path={path} />
-                  <span className={css.rowText}>
-                    <span className={css.rowName}>{fileBaseName(path)}</span>
-                    <span className={css.rowSub}>{t('run.outputsReported')}</span>
-                  </span>
-                  <span className={css.rowEnd}>
-                    <Icon name="eye" size={13} />
-                  </span>
-                </button>
-              </li>
-            ))}
+            {extra.map((path) => {
+              const isPreviewing = previewPath === path
+              return (
+                <li key={`extra:${path}`}>
+                  <button
+                    type="button"
+                    className={css.row}
+                    data-tip={t('run.outputsReported')}
+                    onClick={() => setPreviewPath(previewPath === path ? null : path)}
+                  >
+                    <FileTag path={path} />
+                    <span className={css.rowText}>
+                      <span className={css.rowName}>{fileBaseName(path)}</span>
+                      <span className={css.rowSub}>{t('run.outputsReported')}</span>
+                    </span>
+                    <span className={css.rowEnd}>
+                      <Icon name={isPreviewing ? 'chevronDown' : 'eye'} size={13} />
+                    </span>
+                  </button>
+                  {isPreviewing && (
+                    <div style={{ marginTop: 6, marginBottom: 8 }}>
+                      <ResultPreview
+                        t={t}
+                        path={path}
+                        rpc={props.rpc}
+                        instance={instanceId}
+                        desktop={props.desktop}
+                        onOpenViewer={() => props.onViewPath(path)}
+                        onClose={() => setPreviewPath(null)}
+                      />
+                    </div>
+                  )}
+                </li>
+              )
+            })}
           </ul>
         </section>
       )}

@@ -46,9 +46,17 @@ import type { Appearance, StepColor } from '../../shared/appearance.ts'
 import type { GraphAnalysis } from '../../shared/graph.ts'
 import { inputKind } from '../../shared/inputs.ts'
 import { MAX_TEXT_CODEPOINTS } from '../../shared/limits.ts'
-import { type MemoryEntry, memoryTitle } from '../../shared/memoryLib.ts'
-import { idKey, isInput, isResource, isStep, resolveEffectiveBindings } from '../../shared/model.ts'
 import { linkAllowedByPorts } from '../../shared/linkRules.ts'
+import { type MemoryEntry, memoryTitle } from '../../shared/memoryLib.ts'
+import {
+  canonicalBindings,
+  idKey,
+  isInput,
+  isResource,
+  isStep,
+  makeEdgeId,
+  resolveEffectiveBindings,
+} from '../../shared/model.ts'
 import { codepointLength } from '../../shared/naming.ts'
 import { memoryOf } from '../../shared/presets.ts'
 import {
@@ -72,6 +80,7 @@ import type {
   ResourceItem,
   ResourceKind,
   ResourceView,
+  StepNode,
   TableView,
   ValidationProblem,
   ViewLook,
@@ -101,7 +110,7 @@ import {
   dragZoom,
   snapView,
 } from '../model/display.ts'
-import { type Edit, type Selection, whenOf } from '../model/editor.ts'
+import { type Edit, findEdge, type Selection, whenOf } from '../model/editor.ts'
 import {
   cardSize,
   isCompactResource,
@@ -155,7 +164,6 @@ import {
   useLast,
 } from './motion.tsx'
 import { cx, useFloat } from './primitives.tsx'
-import { StepCardPorts } from './StepCard.tsx'
 import {
   DisplayBody,
   DisplayContext,
@@ -164,6 +172,7 @@ import {
 } from './ResourceDisplay.tsx'
 import { resourceTint } from './ResourcePresets.tsx'
 import { freeFilePath, itemText, KIND_ICON, KIND_LABEL } from './resourceUi.ts'
+import { StepCardPorts } from './StepCard.tsx'
 import { lookOf, StepMark } from './StepMark.tsx'
 import ui from './ui.module.css'
 
@@ -589,7 +598,7 @@ const StepCard = memo(function StepCard(props: NodeProps<StepFlowNode>): React.J
       ) : (
         <p className={css.cardBody}>{data.excerpt}</p>
       )}
-      <StepCardPorts ports={data.ports} bindings={data.bindings} />
+      <StepCardPorts ports={data.ports} bindings={data.bindings} withHandles />
       <Handle
         id="out"
         type="source"
@@ -1839,22 +1848,62 @@ export function isValidConnection(
   link: HandleLink & { sourcePort?: string; targetPort?: string },
   subtypes?: Record<string, string[]>,
 ): boolean {
-  if (!linkAllowed(doc, link)) return false
+  if (idKey(link.source) === idKey(link.target)) return false
   const index = nodeIndex(doc)
   const source = index.get(idKey(link.source))
   const target = index.get(idKey(link.target))
-  if (source !== undefined && target !== undefined && isStep(source) && isStep(target)) {
-    const sPort =
-      link.sourcePort ??
-      (link.sourceHandle && link.sourceHandle !== 'out' && link.sourceHandle !== 'file'
+  if (source === undefined || target === undefined) return false
+
+  const sPort =
+    link.sourcePort ??
+    (link.sourceHandle?.startsWith('out-port-')
+      ? link.sourceHandle.slice('out-port-'.length)
+      : link.sourceHandle &&
+          link.sourceHandle !== 'out' &&
+          link.sourceHandle !== 'file' &&
+          link.sourceHandle !== 'fileUp'
         ? link.sourceHandle
         : undefined)
-    const tPort =
-      link.targetPort ??
-      (link.targetHandle && link.targetHandle !== 'in' && link.targetHandle !== 'read'
+  const tPort =
+    link.targetPort ??
+    (link.targetHandle?.startsWith('in-port-')
+      ? link.targetHandle.slice('in-port-'.length)
+      : link.targetHandle &&
+          link.targetHandle !== 'in' &&
+          link.targetHandle !== 'read' &&
+          link.targetHandle !== 'readTop'
         ? link.targetHandle
         : undefined)
-    if (!linkAllowedByPorts(source.data, target.data, subtypes, sPort, tPort)) {
+
+  // 规范化连接点：步骤间具名端口连线在基础拓扑规则上映射到主流程线 (out -> in)
+  const isStepSource = isStep(source)
+  const isStepTarget = isStep(target)
+  const normalizedLink: HandleLink = {
+    ...link,
+    sourceHandle:
+      isStepSource && (link.sourceHandle?.startsWith('out-port-') || sPort !== undefined)
+        ? 'out'
+        : link.sourceHandle,
+    targetHandle:
+      isStepTarget && (link.targetHandle?.startsWith('in-port-') || tPort !== undefined)
+        ? 'in'
+        : link.targetHandle,
+  }
+
+  if (!linkAllowed(doc, normalizedLink)) return false
+
+  // 拒绝未完整指定的端口对：必须两端同时具名，且必须是步骤间连线
+  const cleanSPort = sPort?.trim() || undefined
+  const cleanTPort = tPort?.trim() || undefined
+  const hasPort = cleanSPort !== undefined || cleanTPort !== undefined
+  if (hasPort) {
+    if (!isStepSource || !isStepTarget || cleanSPort === undefined || cleanTPort === undefined) {
+      return false
+    }
+  }
+
+  if (isStepSource && isStepTarget) {
+    if (!linkAllowedByPorts(source.data, target.data, subtypes, cleanSPort, cleanTPort)) {
       return false
     }
   }
@@ -1870,7 +1919,12 @@ function canvasLinkAllowed(
 
 function canvasPreviewLink(doc: WorkflowDocument, link: HandleLink): LinkPreview | null {
   if (!canvasLinkAllowed(doc, link)) return null
-  return previewLink(doc, link)
+  const normalizedLink: HandleLink = {
+    ...link,
+    sourceHandle: link.sourceHandle?.startsWith('out-port-') ? 'out' : link.sourceHandle,
+    targetHandle: link.targetHandle?.startsWith('in-port-') ? 'in' : link.targetHandle,
+  }
+  return previewLink(doc, normalizedLink)
 }
 
 /** 拖线时给连接线和画布用的上下文：按当前文档预告「连上会是什么线」。 */
@@ -2246,7 +2300,10 @@ export function Canvas(props: CanvasProps): React.JSX.Element {
     const kind = dragKindOf(fromCard, fromHandle)
     const preview =
       valid && toNode !== null
-        ? canvasPreviewLink(doc, linkOf(fromNode, { id: fromHandle, type: fromType }, toNode, toHandle))
+        ? canvasPreviewLink(
+            doc,
+            linkOf(fromNode, { id: fromHandle, type: fromType }, toNode, toHandle),
+          )
         : null
     return { kind, color: preview === null ? dragColor(kind) : PREVIEW_COLOR[preview.kind] }
   }, [dragKey, doc])
@@ -2850,6 +2907,7 @@ export function Canvas(props: CanvasProps): React.JSX.Element {
       const back = analysis.backEdges.has(edge.id)
       const handoff = resolveHandoff(edge.data?.handoff)
       // 计算该边承载的具名数据绑定数量（端口级优先，回落节点级）
+      const sourceNode = doc.nodes.find((n) => idKey(n.id) === idKey(edge.source))
       const targetNode = doc.nodes.find((n) => idKey(n.id) === idKey(edge.target))
       let bindingCount = 0
       if (targetNode && isStep(targetNode)) {
@@ -2860,6 +2918,20 @@ export function Canvas(props: CanvasProps): React.JSX.Element {
           }
         }
       }
+      const sPortHandle =
+        edge.data?.sourcePort &&
+        sourceNode &&
+        isStep(sourceNode) &&
+        sourceNode.data.ports?.outputs?.some((p) => p.name === edge.data?.sourcePort)
+          ? `out-port-${edge.data.sourcePort}`
+          : 'out'
+      const tPortHandle =
+        edge.data?.targetPort &&
+        targetNode &&
+        isStep(targetNode) &&
+        targetNode.data.ports?.inputs?.some((p) => p.name === edge.data?.targetPort)
+          ? `in-port-${edge.data.targetPort}`
+          : 'in'
       // 线色只看条件：选中 / 悬停时描粗、加光晕，不换色——一条线从头到尾就是那一个颜色。
       const color = WHEN_COLOR[mode]
       return reuse({
@@ -2867,8 +2939,8 @@ export function Canvas(props: CanvasProps): React.JSX.Element {
         type: 'wfEdge',
         source: edge.source,
         target: edge.target,
-        sourceHandle: 'out',
-        targetHandle: 'in',
+        sourceHandle: sPortHandle,
+        targetHandle: tPortHandle,
         selected,
         className: cx(
           css.link,
@@ -3117,6 +3189,95 @@ export function Canvas(props: CanvasProps): React.JSX.Element {
               // 步骤右边只连步骤、步骤底边只连资源、资源只连步骤。
               isValidConnection={(connection) => canvasLinkAllowed(docRef.current, connection)}
               onConnect={(connection) => {
+                if (!connection.source || !connection.target) return
+                if (!canvasLinkAllowed(docRef.current, connection)) return
+
+                const rawSPort = connection.sourceHandle?.startsWith('out-port-')
+                  ? connection.sourceHandle.slice('out-port-'.length)
+                  : connection.sourceHandle &&
+                      connection.sourceHandle !== 'out' &&
+                      connection.sourceHandle !== 'file' &&
+                      connection.sourceHandle !== 'fileUp'
+                    ? connection.sourceHandle
+                    : undefined
+                const rawTPort = connection.targetHandle?.startsWith('in-port-')
+                  ? connection.targetHandle.slice('in-port-'.length)
+                  : connection.targetHandle &&
+                      connection.targetHandle !== 'in' &&
+                      connection.targetHandle !== 'read' &&
+                      connection.targetHandle !== 'readTop'
+                    ? connection.targetHandle
+                    : undefined
+
+                const sPort = rawSPort?.trim() || undefined
+                const tPort = rawTPort?.trim() || undefined
+                const hasPort = sPort !== undefined || tPort !== undefined
+
+                // 拒绝未完整指定的端口对（如具名输入与通用输出混连）
+                if (hasPort && (sPort === undefined || tPort === undefined)) {
+                  return
+                }
+
+                // 已存在 edge 时 connect 会 no-op，直接返回，避免继续 setEdgePorts/patchNode 导致错误覆盖
+                const edgeId = makeEdgeId(connection.source, connection.target)
+                if (findEdge(docRef.current, edgeId) !== undefined) {
+                  return
+                }
+
+                // 1. 若为完整具名端口对，保证单次具名连线作为一次原子编辑/撤销（replaceDoc），同时保留原有选择与数据
+                if (sPort !== undefined && tPort !== undefined) {
+                  const currentDoc = docRef.current
+                  const targetNode = currentDoc.nodes.find(
+                    (n) => idKey(n.id) === idKey(connection.target),
+                  )
+                  if (!targetNode || !isStep(targetNode)) {
+                    return
+                  }
+
+                  const currentBindings = targetNode.data.bindings ?? {}
+                  const nextBindings: PortBindings = {
+                    ...currentBindings,
+                    [tPort]: {
+                      node: connection.source,
+                      port: sPort,
+                    },
+                  }
+                  const canonical = canonicalBindings(nextBindings) ?? {}
+
+                  const nextTargetNode: StepNode = {
+                    ...targetNode,
+                    data: {
+                      ...targetNode.data,
+                      bindings: canonical,
+                    },
+                  }
+
+                  const newEdge: WorkflowEdge = {
+                    id: edgeId,
+                    source: connection.source,
+                    target: connection.target,
+                    sourceHandle: null,
+                    targetHandle: null,
+                    data: {
+                      sourcePort: sPort,
+                      targetPort: tPort,
+                    },
+                  }
+
+                  const nextDoc: WorkflowDocument = {
+                    ...currentDoc,
+                    nodes: currentDoc.nodes.map((n) =>
+                      idKey(n.id) === idKey(targetNode.id) ? nextTargetNode : n,
+                    ),
+                    edges: [...currentDoc.edges, newEdge],
+                  }
+
+                  onEdit({ type: 'replaceDoc', doc: nextDoc })
+                  onSelect({ kind: 'edge', id: edgeId })
+                  return
+                }
+
+                // 2. 普通连线：保持原有单次 connect 编辑行为
                 onEdit({ type: 'connect', source: connection.source, target: connection.target })
               }}
               onConnectEnd={(event, state) => {

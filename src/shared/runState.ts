@@ -58,6 +58,12 @@ export type LogEvent = (typeof LOG_EVENTS)[number]
 /** 摘要的长度上限（码位）。建议一两句、200 字以内；超过这个数就是贴原文了。 */
 export const SUMMARY_MAX = 500
 
+export interface RunArtifact {
+  path: string
+  sha256: string
+  size: number
+}
+
 export interface NodeRunState {
   status: NodeStatus
   /** 第几轮，从 1 起；开始过就必填。 */
@@ -71,6 +77,11 @@ export interface NodeRunState {
   summary?: string
   outputs?: string[]
   error?: string
+  runner?: string
+  command?: string
+  errorKind?: string
+  planHash?: string
+  artifacts?: RunArtifact[]
 }
 
 export interface RunLogEntry {
@@ -130,6 +141,11 @@ const NODE_KEYS = [
   'summary',
   'outputs',
   'error',
+  'runner',
+  'command',
+  'errorKind',
+  'planHash',
+  'artifacts',
 ] as const
 const LOG_KEYS = ['at', 'node', 'event', 'round', 'verdict', 'detail', 'by'] as const
 
@@ -381,9 +397,13 @@ function checkNode(
   }
   checkTime(raw.startedAt, `${path}.startedAt`, status === 'running', issue)
   checkTime(raw.finishedAt, `${path}.finishedAt`, status === 'done' || status === 'failed', issue)
-  for (const key of ['by', 'summary', 'error'] as const) {
+  for (const key of ['by', 'summary', 'error', 'runner', 'command', 'errorKind'] as const) {
     if (raw[key] !== undefined && typeof raw[key] !== 'string')
       issue(`${path}.${key}`, '必须是文字')
+  }
+  const planHash = raw.planHash === undefined ? undefined : scalarText(raw.planHash)
+  if (raw.planHash !== undefined && planHash === undefined) {
+    issue(`${path}.planHash`, '必须是文字')
   }
   if (typeof raw.summary === 'string' && [...raw.summary].length > SUMMARY_MAX) {
     issue(`${path}.summary`, `太长了（${[...raw.summary].length} 字）：写一两句结论就够，别贴原文`)
@@ -407,6 +427,45 @@ function checkNode(
       issue(`${path}.outputs`, '必须是文件路径的列表，例如 [docs/review.md]')
     }
   }
+  let artifacts: RunArtifact[] | undefined
+  if (raw.artifacts !== undefined) {
+    if (!Array.isArray(raw.artifacts)) {
+      issue(`${path}.artifacts`, '必须是产物列表')
+    } else {
+      const list: RunArtifact[] = []
+      raw.artifacts.forEach((item, index) => {
+        if (!isRecord(item)) {
+          issue(`${path}.artifacts[${index}]`, '必须是映射')
+          return
+        }
+        if (typeof item.path !== 'string' || item.path.trim() === '') {
+          issue(`${path}.artifacts[${index}].path`, '必须是非空文字')
+        }
+        if (typeof item.sha256 !== 'string' || item.sha256.trim() === '') {
+          issue(`${path}.artifacts[${index}].sha256`, '必须是非空文字')
+        }
+        if (typeof item.size !== 'number' || Number.isNaN(item.size) || item.size < 0) {
+          issue(`${path}.artifacts[${index}].size`, '必须是非负数')
+        }
+        if (
+          typeof item.path === 'string' &&
+          item.path.trim() !== '' &&
+          typeof item.sha256 === 'string' &&
+          item.sha256.trim() !== '' &&
+          typeof item.size === 'number' &&
+          !Number.isNaN(item.size) &&
+          item.size >= 0
+        ) {
+          list.push({
+            path: item.path,
+            sha256: item.sha256,
+            size: item.size,
+          })
+        }
+      })
+      artifacts = list
+    }
+  }
   if (issues.length > before || status === undefined) return null
   return {
     status,
@@ -418,6 +477,11 @@ function checkNode(
     ...(typeof raw.summary === 'string' ? { summary: raw.summary } : {}),
     ...(Array.isArray(raw.outputs) ? { outputs: raw.outputs as string[] } : {}),
     ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+    ...(typeof raw.runner === 'string' ? { runner: raw.runner } : {}),
+    ...(typeof raw.command === 'string' ? { command: raw.command } : {}),
+    ...(typeof raw.errorKind === 'string' ? { errorKind: raw.errorKind } : {}),
+    ...(planHash !== undefined ? { planHash } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
   }
 }
 

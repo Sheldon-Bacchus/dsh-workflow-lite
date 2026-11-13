@@ -72,7 +72,10 @@ export function portTypesCompatible(
   const normB = b.trim()
   if (normA === '' || normB === '') return false
 
-  // 1. 类型相等
+  // 1. 未知类型不猜：unknown 与任何类型（含 unknown）都不兼容
+  if (normA.toLowerCase() === 'unknown' || normB.toLowerCase() === 'unknown') return false
+
+  // 2. 类型相等
   if (normA === normB) return true
 
   // 2. 无子类型词表时，未知不猜
@@ -103,9 +106,22 @@ export function linkAllowedByPorts(
   sourcePort?: string,
   targetPort?: string,
 ): boolean {
-  // 两端任一方未声明 ports 时放行（兼容旧图）
-  if (source.ports === undefined || target.ports === undefined) {
-    return true
+  const sName =
+    typeof sourcePort === 'string' && sourcePort.trim() !== '' ? sourcePort.trim() : undefined
+  const tName =
+    typeof targetPort === 'string' && targetPort.trim() !== '' ? targetPort.trim() : undefined
+  const isPortLevel = sName !== undefined || tName !== undefined
+
+  // 1. 端口级连接门禁：无端口（untyped）节点禁止端口级连接
+  if (isPortLevel) {
+    if (source.ports === undefined || target.ports === undefined) {
+      return false
+    }
+  } else {
+    // 2. 节点级连线：保持旧图兼容，未声明端口的普通 prompt 节点仍可做节点级连线
+    if (source.ports === undefined || target.ports === undefined) {
+      return true
+    }
   }
 
   const outputs = source.ports.outputs ?? []
@@ -115,11 +131,6 @@ export function linkAllowedByPorts(
   if (outputs.length === 0 || inputs.length === 0) {
     return false
   }
-
-  const sName =
-    typeof sourcePort === 'string' && sourcePort.trim() !== '' ? sourcePort.trim() : undefined
-  const tName =
-    typeof targetPort === 'string' && targetPort.trim() !== '' ? targetPort.trim() : undefined
 
   const filteredOutputs = sName
     ? outputs.filter((p) => p.name.trim() === sName)

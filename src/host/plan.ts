@@ -17,7 +17,16 @@
  */
 
 import { join } from 'node:path'
-import { buildFullText, buildPlan, buildTaskTexts, planIdOf } from '../shared/compile.ts'
+import {
+  buildFullText,
+  buildPlan,
+  buildTaskTexts,
+  deriveGraphNodeStates,
+  type NodePlanStatus,
+  type PlanResult,
+  planHashOf,
+  planIdOf,
+} from '../shared/compile.ts'
 import { analyzeGraph } from '../shared/graph.ts'
 import { isStep } from '../shared/model.ts'
 import { bindRoot, rootOf } from '../shared/outputPaths.ts'
@@ -26,8 +35,8 @@ import { bindDirs } from '../shared/resources.ts'
 import type {
   InputAnswer,
   PlanId,
-  PlanResult,
   ToolWarning,
+  ValidationCode,
   ValidationProblem,
   WorkflowDocument,
 } from '../shared/types.ts'
@@ -62,6 +71,8 @@ export interface CompileOptions {
 export interface CompileBundle {
   /** 内容哈希前 8 位（实例的快照把实例 id 定进了产出根目录，所以每个实例各不相同）。 */
   planId: PlanId
+  /** 对规范化计划算 sha256 前 12 位。 */
+  planHash: string
   /** 派发计划（或整卷版）文本；有编译级问题时为空串。 */
   plan: string
   /** **只装编译级问题**（阻塞编译的那几条）。 */
@@ -70,6 +81,8 @@ export interface CompileBundle {
   warnings: ToolWarning[]
   /** 任务描述路径（步骤 id → 绝对路径）；预览时路径里是 `{instance}`。 */
   payloadPaths: Record<string, string>
+  /** 编译时按节点判定状态（ready / needs-install / prompt-only）。不改图。 */
+  nodeStates: Record<string, NodePlanStatus>
 }
 
 /**
@@ -148,28 +161,59 @@ export async function compileDocument(
 
   const warnings = problemsToWarnings([...problems])
   const asRecord = (): Record<string, string> => Object.fromEntries(payloadPaths)
+  const nodeStates = deriveGraphNodeStates(document)
+
+  for (const node of document.nodes.filter(isStep)) {
+    const status = nodeStates[node.id]
+    if (status === 'needs-install') {
+      const missing: string[] = []
+      if (!node.data.runtime) missing.push('runtime')
+      if (!node.data.entry) missing.push('entry')
+      if (Array.isArray(node.data.requirements) && node.data.requirements.length > 0) {
+        missing.push(...node.data.requirements)
+      }
+      warnings.push({
+        level: 'warning',
+        code: 'needs_install' as unknown as ValidationCode,
+        message: `步骤 ${node.id} 依赖缺失（${missing.join(', ')}），标记为 needs-install`,
+        nodes: [node.id],
+      })
+    }
+  }
 
   if (options.full === true) {
     // 整卷版：给人读的，**不写文件**（它是预览 / 导出，不是派发）。
     const text = buildFullText(facts, analysis, planOptions)
+    const planHash = planHashOf(text)
     return {
       ok: true,
       result: {
         planId,
+        planHash,
         plan: text,
         problems: text === '' ? buildPlan(facts, analysis, planOptions).problems : [],
         warnings,
         payloadPaths: asRecord(),
+        nodeStates,
       },
     }
   }
 
   const result: PlanResult = buildPlan(facts, analysis, planOptions)
+  const planHash = result.planHash ?? planHashOf(result.plan)
   if (result.problems.length > 0) {
     // 编译级 ⇒ 不出计划、也不写文件（不留下与计划对不上的任务描述）。
     return {
       ok: true,
-      result: { planId, plan: '', problems: result.problems, warnings, payloadPaths: asRecord() },
+      result: {
+        planId,
+        planHash: '',
+        plan: '',
+        problems: result.problems,
+        warnings,
+        payloadPaths: asRecord(),
+        nodeStates,
+      },
     }
   }
 
@@ -192,7 +236,15 @@ export async function compileDocument(
   }
   return {
     ok: true,
-    result: { planId, plan: result.plan, problems: [], warnings, payloadPaths: asRecord() },
+    result: {
+      planId,
+      planHash,
+      plan: result.plan,
+      problems: [],
+      warnings,
+      payloadPaths: asRecord(),
+      nodeStates,
+    },
   }
 }
 

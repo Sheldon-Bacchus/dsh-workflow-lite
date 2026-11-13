@@ -41,6 +41,10 @@ import type {
   MemoryType,
   NodeData,
   NodeIndexEntry,
+  NodePorts,
+  NodeResources,
+  NodeRuntime,
+  NodeSourceRef,
   PlanId,
   TemplateEntry,
   ToolWarning,
@@ -120,6 +124,8 @@ export const WORKFLOW_LITE_ENDPOINTS = [
   'host/list',
   'host/skills',
   'host/skill',
+  'catalog/skills',
+  'catalog/tools',
   'config/get',
   'config/set',
   'pack/scan',
@@ -535,6 +541,8 @@ export interface WorkflowLiteRpcMap {
   'host/list': { args: HostListRequest; result: HostListResponse }
   'host/skills': { args: HostSkillsRequest; result: HostSkillsResponse }
   'host/skill': { args: HostSkillRequest; result: HostSkillResponse }
+  'catalog/skills': { args: CatalogSkillsRequest; result: CatalogSkillsResponse }
+  'catalog/tools': { args: CatalogToolsRequest; result: CatalogToolsResponse }
   'config/get': { args: Record<string, never>; result: PluginConfigView }
   'config/set': { args: PluginConfigWrite; result: PluginConfigView }
   'pack/scan': { args: PackScanRequest; result: PackScanResponse }
@@ -598,6 +606,144 @@ export interface HostSkillsResponse {
   skills: HostSkillEntry[]
   /** 没装 skill 服务时为假（前端只能手写名字）。 */
   available: boolean
+}
+
+/**
+ * `catalog/skills`：步骤库用的全量技能目录（以官方 `ctx.skills` 注册表为准）。
+ *
+ * 与 `host/skills` 的差别是口径而不是通道：这里**不按 modelInvocable 过滤**——停用的、只读的、
+ * 内置的、provider 注册的都要能展示，只是各自带上真实状态；调用与否由执行阶段另行判定。
+ * 注册表本身按名字优先级合并同名条目，所以 `raw - total` 就是被注册表合并掉的条数。
+ */
+export interface CatalogSkillsRequest {
+  cwd?: string
+  session?: string
+}
+/** 来源桶：注册表的 `source` 原值决定它落在哪一组。 */
+export type CatalogSkillBucket =
+  | 'project'
+  | 'user'
+  | 'bundled'
+  | 'runtime'
+  | 'bio-qc'
+  | 'bio-align'
+  | 'bio-quant'
+  | 'bio-single-cell'
+  | 'bio-variant'
+  | 'bio-assembly'
+  | 'bio-annotation'
+  | 'bio-epi'
+  | 'bio-meta'
+  | 'bio-viz'
+  | 'bio-other'
+  | 'cadd'
+  | 'galaxy'
+  | 'galaxy-qc'
+  | 'galaxy-align'
+  | 'galaxy-quant'
+  | 'galaxy-single-cell'
+  | 'galaxy-variant'
+  | 'galaxy-assembly'
+  | 'galaxy-annotation'
+  | 'galaxy-epi'
+  | 'galaxy-meta'
+  | 'galaxy-viz'
+  | 'galaxy-other'
+  | 'custom'
+  | 'other'
+export interface CatalogSkillItem {
+  /** 稳定标识：`skill:<name>`（注册表已按名字合并）。 */
+  id: string
+  name: string
+  description: string
+  whenToUse?: string
+  /** 注册表给的原始来源值（`project-dsh`、`user-agents`、`bundled`…）。 */
+  source: string
+  bucket: CatalogSkillBucket
+  /** SKILL.md 绝对路径（分隔符统一成 `/`）；运行时注册的技能没有。 */
+  path?: string
+  /** 发现它的 provider（注册表内部名字）。 */
+  provider: string
+  modelInvocable: boolean
+  userInvocable: boolean
+  /** available = 可展示可添加；disabled = 被策略关掉（仍展示）；unparsed = 缺正文或描述。 */
+  state: 'available' | 'disabled' | 'unparsed'
+  /** 只读：文件型 skill 一律只读（规范 5.1.2 / 来源表）；画布不回写源 SKILL.md。 */
+  readOnly: boolean
+  /** 执行状态：社区技能只做静态校验（A-2 要求显式标注 STATIC_VALIDATION_ONLY）。 */
+  execution: 'runnable' | 'static-validation-only'
+  /** 端口声明（若 SKILL.md frontmatter 声明了合法端口）。 */
+  ports?: NodePorts
+  /** 来源引用（带 12 位 sha256 标引与来源路径）。 */
+  sourceRef?: NodeSourceRef
+  /** 12 位 sha256 指纹（文件原始字节前 12 位十六进制）。 */
+  digest12?: string
+  /** 执行运行环境（python | node | shell）。 */
+  runtime?: NodeRuntime
+  /** 执行入口脚本或命令。 */
+  entry?: string
+  /** 依赖包清单。 */
+  requirements?: string[]
+  /** 资源上限限制（内存、CPU 核心数、超时秒数）。 */
+  resources?: NodeResources
+  /** 是否可执行：runtime 与 entry 都存在时为 true；纯提示词技能为 false。 */
+  runnable: boolean
+}
+export interface CatalogSkillBucketCount {
+  key: CatalogSkillBucket
+  count: number
+}
+export interface CatalogSkillsResponse {
+  /** 没装 skill 服务时为假；此时前端必须显式显示不可用，不得回落到任何静态清单。 */
+  available: boolean
+  /** `available` 为假时的原因。 */
+  reason?: string
+  /** 去重后的条目数（= items.length）。 */
+  total: number
+  /** 注册表返回的原始条数；与 total 的差是被注册表按名字合并掉的。 */
+  raw: number
+  /** 发现是否完整（provider 全部返回且目录未被改动）。 */
+  complete: boolean
+  items: CatalogSkillItem[]
+  /** 非空分组，固定顺序：project → user → bundled → runtime → custom → other。 */
+  buckets: CatalogSkillBucketCount[]
+  /** 发现过程中的问题（未完成、observe 失败等），没有就空数组。 */
+  problems: { kind: string; message: string }[]
+}
+/** catalog/tools：宿主插件工具目录（步骤库第三分区，只读展示 + 可拖拽编排）。 */
+export interface CatalogToolItem {
+  /** 稳定标识：plugin:<toolName>。 */
+  id: string
+  source: 'plugin'
+  /** 工具在宿主注册表里的公开名称。 */
+  name: string
+  /** 面向模型与用户的描述。 */
+  description: string
+  /** available=来源已证实；unknown=可见但未证实归属；disabled=插件或工具被禁用。 */
+  status: 'available' | 'unknown' | 'disabled'
+  /** 经证实的插件 ID 或模块名。 */
+  pluginId?: string
+  /** 输入参数 JSON Schema（已脱敏）。 */
+  schema?: Record<string, unknown>
+  /** 能否拖入画布成为步骤（对应 status 为 available）。 */
+  draggable: boolean
+  /** 执行期调用权限口径：引擎不直连，交宿主工具运行时派发。 */
+  callable: 'executable' | 'approval_required' | 'restricted' | 'unsupported'
+}
+
+export interface CatalogToolsRequest {
+  /** 会话的工作区（与 catalog/skills 同一套作用域字段；当前实现按整个 ctx 读取，字段留给后续按作用域收窄）。 */
+  cwd?: string
+  session?: string
+}
+
+export interface CatalogToolsResponse {
+  /** 宿主是否提供了工具目录（ctx.tools 不可用时为 false）。 */
+  available: boolean
+  reason?: string
+  total: number
+  items: CatalogToolItem[]
+  problems: { kind: string; message: string }[]
 }
 
 /** `host/skill`：读一个 skill 的全文（预览用）。 */

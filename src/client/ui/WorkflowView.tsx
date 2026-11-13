@@ -1193,6 +1193,7 @@ function Shell(props: {
                   })
                 }
                 onClose={toggleLibrary}
+                host={host}
               />
             </div>
           )}

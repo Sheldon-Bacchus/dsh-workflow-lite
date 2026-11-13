@@ -25,6 +25,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
 import { registerAuthoringSkill } from './host/authoringSkill.ts'
 import { registerBoardSkill } from './host/boardSkill.ts'
+import { createPluginCatalogSource } from './host/catalog/pluginCatalog.ts'
 import {
   CONFIG_KEYS,
   Config,
@@ -168,6 +169,15 @@ export async function apply(ctx: Context, config: WorkflowLiteSettings): Promise
       }),
       runs,
       skills: createSkillViewer(ctx, () => skills),
+      // 插件工具目录：执行仍由宿主工具运行时派发，画布只读展示 + 编排引用。
+      catalogTools: () => {
+        if (ctx.tools === undefined) return undefined
+        const catalog = createPluginCatalogSource(ctx)
+        return catalog.list().map((entry) => {
+          const details = catalog.getStatusDetails(entry)
+          return { ...entry, draggable: details.draggable, callable: details.callable }
+        })
+      },
       config: { port: () => settings, live: liveConfig },
       // 导入的 skill 装进各家 agent 通用的那个目录（DSH 也从这里发现 skill）。
       pack: {

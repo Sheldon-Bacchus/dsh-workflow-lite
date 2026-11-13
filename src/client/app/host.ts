@@ -8,7 +8,13 @@
  * @module @xiaoso/dsh-workflow-lite/client/app/host
  */
 
-import type { HostListResponse, HostSkillResponse, HostSkillsResponse } from '../../shared/wire.ts'
+import type {
+  CatalogSkillsResponse,
+  CatalogToolsResponse,
+  HostListResponse,
+  HostSkillResponse,
+  HostSkillsResponse,
+} from '../../shared/wire.ts'
 import type { WorkflowLiteRpc } from '../rpc.ts'
 import type { Desktop } from './desktop.ts'
 import { type MemoryStore, memoryStore } from './memories.ts'
@@ -24,11 +30,17 @@ export interface HostAccess {
   skills(): Promise<HostSkillsResponse>
   /** 读一个 skill 的全文。 */
   skill(name: string): Promise<HostSkillResponse>
+  /** 步骤库用的全量技能目录（以官方 ctx.skills 注册表为准）。 */
+  catalogSkills(): Promise<CatalogSkillsResponse>
+  /** 步骤库用的插件工具目录（宿主 ctx.tools 注册表，执行由宿主派发）。 */
+  catalogTools(): Promise<CatalogToolsResponse>
   /** 插件的记忆库（记忆卡引用的就是它里面的一条）。 */
   memories: MemoryStore
 }
 
 const skillCache = new Map<string, Promise<HostSkillsResponse>>()
+const catalogSkillCache = new Map<string, Promise<CatalogSkillsResponse>>()
+const catalogToolCache = new Map<string, Promise<CatalogToolsResponse>>()
 
 export function createHostAccess(
   rpc: WorkflowLiteRpc,
@@ -59,6 +71,27 @@ export function createHostAccess(
       return pending
     },
     skill: (name) => rpc.call('host/skill', { name, ...scope }),
+    catalogSkills: () => {
+      const key = `${session ?? ''}\n${cwd ?? ''}`
+      let pending = catalogSkillCache.get(key)
+      if (pending === undefined) {
+        pending = rpc.call('catalog/skills', scope)
+        // 失败了不记：下次再点再问。
+        pending.catch(() => catalogSkillCache.delete(key))
+        catalogSkillCache.set(key, pending)
+      }
+      return pending
+    },
+    catalogTools: () => {
+      const key = `${session ?? ''}\n${cwd ?? ''}`
+      let pending = catalogToolCache.get(key)
+      if (pending === undefined) {
+        pending = rpc.call('catalog/tools', scope)
+        pending.catch(() => catalogToolCache.delete(key))
+        catalogToolCache.set(key, pending)
+      }
+      return pending
+    },
     memories: memoryStore(rpc),
   }
 }

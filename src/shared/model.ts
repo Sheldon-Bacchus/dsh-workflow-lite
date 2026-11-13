@@ -37,6 +37,14 @@ import {
   NODE_TYPE,
   type NodeData,
   type NodePorts,
+  NODE_RUNNERS,
+  NODE_RUNTIMES,
+  type NodeResources,
+  type NodeRunner,
+  type NodeRuntime,
+  NODE_SOURCE_KINDS,
+  type NodeSourceKind,
+  type NodeSourceRef,
   type OutputSpec,
   type PortBinding,
   type PortBindings,
@@ -73,6 +81,12 @@ export const DATA_KEYS = [
   'output',
   'ports',
   'bindings',
+  'source',
+  'runtime',
+  'entry',
+  'requirements',
+  'resources',
+  'runner',
 ] as const
 /** 输入节点的 data 键序。 */
 const INPUT_KEYS = [
@@ -216,6 +230,21 @@ export function readNodeData(raw: unknown): NodeData {
     const bindings = readBindings(raw.bindings)
     if (bindings !== undefined) data.bindings = bindings
   }
+  if (isPlainObject(raw.source)) {
+    const source = readSource(raw.source)
+    if (source !== undefined) data.source = source
+  }
+  if (isNodeRuntime(raw.runtime)) data.runtime = raw.runtime
+  if (typeof raw.entry === 'string') data.entry = raw.entry
+  if (Array.isArray(raw.requirements)) {
+    const requirements = canonicalRequirements(raw.requirements)
+    if (requirements !== undefined) data.requirements = requirements
+  }
+  if (isPlainObject(raw.resources)) {
+    const resources = readResources(raw.resources)
+    if (resources !== undefined) data.resources = resources
+  }
+  if (isNodeRunner(raw.runner)) data.runner = raw.runner
   return data
 }
 
@@ -345,6 +374,108 @@ export function canonicalBindings(bindings: PortBindings | undefined): PortBindi
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+/**
+ * 判定是否合法来源类型。
+ */
+export function isNodeSourceKind(kind: unknown): kind is NodeSourceKind {
+  return typeof kind === 'string' && (NODE_SOURCE_KINDS as readonly string[]).includes(kind)
+}
+
+/**
+ * 判定是否合法执行运行环境。
+ */
+export function isNodeRuntime(runtime: unknown): runtime is NodeRuntime {
+  return typeof runtime === 'string' && (NODE_RUNTIMES as readonly string[]).includes(runtime)
+}
+
+/**
+ * 判定是否合法执行宿主环境。
+ */
+export function isNodeRunner(runner: unknown): runner is NodeRunner {
+  return typeof runner === 'string' && (NODE_RUNNERS as readonly string[]).includes(runner)
+}
+
+/**
+ * 从原始对象里挑出节点来源引用（技能卡等，带 12 位 sha256 标引与来源路径）。
+ */
+export function readSource(raw: unknown): NodeSourceRef | undefined {
+  if (!isPlainObject(raw)) return undefined
+  if (!isNodeSourceKind(raw.kind)) return undefined
+  if (typeof raw.source !== 'string' || typeof raw.digest12 !== 'string') return undefined
+  const ref: NodeSourceRef = {
+    kind: raw.kind,
+    source: raw.source,
+    digest12: raw.digest12,
+  }
+  if (typeof raw.path === 'string') ref.path = raw.path
+  return ref
+}
+
+/** 来源引用的规范写法：固定键序，全空返回 undefined。 */
+export function canonicalSource(source: NodeSourceRef | undefined): NodeSourceRef | undefined {
+  if (source === undefined) return undefined
+  if (!isNodeSourceKind(source.kind)) return undefined
+  if (typeof source.source !== 'string' || typeof source.digest12 !== 'string') return undefined
+  const out: NodeSourceRef = {
+    kind: source.kind,
+    source: source.source,
+    ...(source.path === undefined ? {} : { path: source.path }),
+    digest12: source.digest12,
+  }
+  return out
+}
+
+/** 从原始对象里挑出资源上限已知键。全空返回 undefined。 */
+export function readResources(raw: unknown): NodeResources | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const res: NodeResources = {}
+  if (typeof raw.memory === 'string') res.memory = raw.memory
+  if (typeof raw.cpu === 'number' && Number.isFinite(raw.cpu)) res.cpu = raw.cpu
+  if (typeof raw.timeout === 'number' && Number.isFinite(raw.timeout)) res.timeout = raw.timeout
+  return Object.keys(res).length > 0 ? res : undefined
+}
+
+/** 资源上限的规范写法：固定键序（memory / cpu / timeout），全空返回 undefined。 */
+export function canonicalResources(resources: NodeResources | undefined): NodeResources | undefined {
+  return readResources(resources)
+}
+
+/** 依赖包清单规范写法：过滤非字符串项，空清单返回 undefined（整键省略）。 */
+export function canonicalRequirements(requirements: unknown): string[] | undefined {
+  if (!Array.isArray(requirements)) return undefined
+  const list = requirements.filter((item): item is string => typeof item === 'string')
+  return list.length > 0 ? [...list] : undefined
+}
+
+/** 节点 `data` 的规范写法（按固定键序挑键），写盘与比较都可用它。 */
+export function canonicalNodeData(data: NodeData): NodeData {
+  const out: Record<string, unknown> = {}
+  for (const key of DATA_KEYS) {
+    const value =
+      key === 'output'
+        ? canonicalOutput(data.output)
+        : key === 'ports'
+          ? canonicalPorts(data.ports)
+          : key === 'bindings'
+            ? canonicalBindings(data.bindings)
+            : key === 'source'
+              ? canonicalSource(data.source)
+              : key === 'runtime'
+                ? (isNodeRuntime(data.runtime) ? data.runtime : undefined)
+                : key === 'entry'
+                  ? (typeof data.entry === 'string' ? data.entry : undefined)
+                  : key === 'requirements'
+                    ? canonicalRequirements(data.requirements)
+                    : key === 'resources'
+                      ? canonicalResources(data.resources)
+                      : key === 'runner'
+                        ? (isNodeRunner(data.runner) ? data.runner : undefined)
+                        : data[key]
+    if (value !== undefined) out[key] = value
+  }
+  return out as NodeData
+}
+
 /** 规范化节点数据并提供缺省 bindings（{}）。 */
 export function normalizeNodeData(raw: unknown): NodeData {
   const data = readNodeData(raw)
@@ -411,7 +542,16 @@ export function sameNodeData(a: NodeData, b: NodeData): boolean {
     JSON.stringify(canonicalPorts(a.ports) ?? null) ===
       JSON.stringify(canonicalPorts(b.ports) ?? null) &&
     JSON.stringify(canonicalBindings(a.bindings) ?? null) ===
-      JSON.stringify(canonicalBindings(b.bindings) ?? null)
+      JSON.stringify(canonicalBindings(b.bindings) ?? null) &&
+    JSON.stringify(canonicalSource(a.source) ?? null) ===
+      JSON.stringify(canonicalSource(b.source) ?? null) &&
+    a.runtime === b.runtime &&
+    a.entry === b.entry &&
+    a.runner === b.runner &&
+    JSON.stringify(canonicalRequirements(a.requirements) ?? null) ===
+      JSON.stringify(canonicalRequirements(b.requirements) ?? null) &&
+    JSON.stringify(canonicalResources(a.resources) ?? null) ===
+      JSON.stringify(canonicalResources(b.resources) ?? null)
   )
 }
 
@@ -439,6 +579,11 @@ export function cloneNodeData(data: NodeData): NodeData {
       copy.bindings[k] = { ...v }
     }
   }
+  if (data.source !== undefined) {
+    copy.source = { ...data.source }
+  }
+  if (data.requirements !== undefined) copy.requirements = [...data.requirements]
+  if (data.resources !== undefined) copy.resources = { ...data.resources }
   return copy
 }
 
@@ -1085,23 +1230,11 @@ function pickNode(node: WorkflowNode): Record<string, unknown> {
   if (isResource(node)) {
     return { id: node.id, type: RESOURCE_TYPE, position, data: canonicalResource(node.data) }
   }
-  const data: Record<string, unknown> = {}
-  for (const key of DATA_KEYS) {
-    const value =
-      key === 'output'
-        ? canonicalOutput(node.data.output)
-        : key === 'ports'
-          ? canonicalPorts(node.data.ports)
-          : key === 'bindings'
-            ? canonicalBindings(node.data.bindings)
-            : node.data[key]
-    if (value !== undefined) data[key] = value
-  }
   return {
     id: node.id,
     type: NODE_TYPE,
     position,
-    data,
+    data: canonicalNodeData(node.data) as Record<string, unknown>,
   }
 }
 

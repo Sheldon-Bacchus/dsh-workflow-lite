@@ -359,6 +359,33 @@ export interface PortBinding {
 /** 节点输入端口绑定表：[输入端口名]: 源节点与源输出口。 */
 export type PortBindings = Record<string, PortBinding>
 
+/** 节点来源类型：技能、工具、MCP、插件。 */
+export const NODE_SOURCE_KINDS = ['skill', 'tool', 'mcp', 'plugin'] as const
+export type NodeSourceKind = (typeof NODE_SOURCE_KINDS)[number]
+
+/** 节点来源引用（技能卡等；带 12 位 sha256 标引与来源路径）。 */
+export interface NodeSourceRef {
+  kind: NodeSourceKind
+  source: string
+  path?: string
+  digest12: string
+}
+
+/** 节点执行运行环境。 */
+export const NODE_RUNTIMES = ['python', 'node', 'shell'] as const
+export type NodeRuntime = (typeof NODE_RUNTIMES)[number]
+
+/** 节点执行宿主环境。 */
+export const NODE_RUNNERS = ['win', 'wsl', 'docker', 'remote'] as const
+export type NodeRunner = (typeof NODE_RUNNERS)[number]
+
+/** 节点资源上限限制（内存、CPU 核心数、超时秒数）。 */
+export interface NodeResources {
+  memory?: string
+  cpu?: number
+  timeout?: number
+}
+
 export interface NodeData {
   /** 显示名。不要求唯一、不参与寻址与排序；缺省或空串时回落渲染 `id`。**不得含换行或 `|`**。 */
   label?: string
@@ -384,6 +411,20 @@ export interface NodeData {
    * 具名端口绑定：{ [inputPortName]: { node: string; port: string } }，一条画布边可承载多条具名绑定。
    */
   bindings?: PortBindings
+  /**
+   * 节点来源引用（技能卡等；带 12 位 sha256 标引与来源路径）。
+   */
+  source?: NodeSourceRef
+  /** 执行运行环境。 */
+  runtime?: NodeRuntime
+  /** 执行入口脚本或命令。 */
+  entry?: string
+  /** 依赖包清单。 */
+  requirements?: string[]
+  /** 资源上限限制（内存、CPU 核心数、超时秒数）。 */
+  resources?: NodeResources
+  /** 执行宿主环境。 */
+  runner?: NodeRunner
 }
 
 /** 一个产出：文件路径（相对工作区根）+ 可选的生成规则。 */
@@ -546,6 +587,7 @@ export type ValidationCode =
   | 'E_BINDING_PORT_MISSING'
   | 'E_BINDING_NO_EDGE'
   | 'E_BINDING_TYPE_INCOMPATIBLE'
+  | 'E_BINDING_HALF_SPECIFIED'
   | 'E_BINDING_REQUIRED_MISSING'
   // 警告
   | 'loop_without_exit'

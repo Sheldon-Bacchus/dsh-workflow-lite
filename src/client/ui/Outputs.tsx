@@ -25,6 +25,9 @@ import overlay from './overlay.module.css'
 import { cx, Modal } from './primitives.tsx'
 import { Segmented } from './Segmented.tsx'
 import ui from './ui.module.css'
+import type { Desktop } from '../app/desktop.ts'
+import type { WorkflowLiteRpc } from '../rpc.ts'
+import { ResultPreview } from './ResultPreview.tsx'
 
 type OutputMode = 'unset' | 'file' | 'none'
 
@@ -223,15 +226,20 @@ function OutputRow(props: {
 // 只读的清单（内置步骤）
 // ─────────────────────────────────────────────────────────────
 
-/** 只读地列出产出：点一个文件，在模态框里看它的完整生成规则。 */
+/** 只读地列出产出：点一个文件在面板内直接预览，或在模态框里看它的完整生成规则。 */
 export function OutputList(props: {
   t: T
   output: NodeData['output']
   owner: string
+  root?: string | undefined
+  rpc?: WorkflowLiteRpc
+  instance?: string
+  desktop?: Desktop
 }): React.JSX.Element {
   const { t, output } = props
   const specs = outputSpecs(output)
   const [viewing, setViewing] = useState<OutputSpec | null>(null)
+  const [previewPath, setPreviewPath] = useState<string | null>(null)
   if (specs.length === 0) {
     return (
       <span className={css.readonlyChip}>
@@ -242,17 +250,44 @@ export function OutputList(props: {
   }
   return (
     <div className={css.outList} data-testid="wl-outputs">
-      {specs.map((spec) => (
-        <OutputRow
-          key={spec.path}
-          t={t}
-          spec={spec}
-          editable={false}
-          onOpen={() => setViewing(spec)}
-        />
-      ))}
+      {specs.map((spec) => {
+        const fullPath = props.root ? resolveOutputPath(props.root, spec.path) : spec.path
+        const isPreviewing = previewPath === spec.path
+        return (
+          <div key={spec.path} style={{ display: 'flex', flexDirection: 'column' }}>
+            <OutputRow
+              t={t}
+              spec={spec}
+              editable={false}
+              onOpen={() => setPreviewPath(isPreviewing ? null : spec.path)}
+            />
+            {isPreviewing && (
+              <div style={{ marginTop: 6, marginBottom: 8 }}>
+                <ResultPreview
+                  t={t}
+                  path={fullPath}
+                  rpc={props.rpc}
+                  instance={props.instance}
+                  desktop={props.desktop}
+                  onOpenViewer={() => setViewing(spec)}
+                  onClose={() => setPreviewPath(null)}
+                />
+              </div>
+            )}
+          </div>
+        )
+      })}
       {viewing !== null && (
-        <OutputViewer t={t} owner={props.owner} spec={viewing} onClose={() => setViewing(null)} />
+        <OutputViewer
+          t={t}
+          owner={props.owner}
+          spec={viewing}
+          root={props.root}
+          rpc={props.rpc}
+          instance={props.instance}
+          desktop={props.desktop}
+          onClose={() => setViewing(null)}
+        />
       )}
     </div>
   )
@@ -479,10 +514,15 @@ function OutputViewer(props: {
   t: T
   owner: string
   spec: OutputSpec
+  root?: string | undefined
+  rpc?: WorkflowLiteRpc
+  instance?: string
+  desktop?: Desktop
   onClose(): void
 }): React.JSX.Element {
   const { t, spec } = props
   const rule = spec.rule?.trim() ?? ''
+  const fullPath = props.root ? resolveOutputPath(props.root, spec.path) : spec.path
   return (
     <Modal label={t('out.viewTitle')} testId="wl-output-dialog" onDismiss={props.onClose}>
       <SheetHead
@@ -514,6 +554,18 @@ function OutputViewer(props: {
             </div>
           )}
           <p className={css.help}>{t('out.ruleHint')}</p>
+        </section>
+        <section className={css.field}>
+          <div className={css.label}>
+            <span>产物预览</span>
+          </div>
+          <ResultPreview
+            t={t}
+            path={fullPath}
+            rpc={props.rpc}
+            instance={props.instance}
+            desktop={props.desktop}
+          />
         </section>
       </div>
       <footer className={overlay.sheetFoot}>

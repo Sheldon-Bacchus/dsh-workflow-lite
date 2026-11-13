@@ -58,7 +58,6 @@ import type {
   InputNode,
   PlanFacts,
   PlanId,
-  PlanResult,
   ResourceItem,
   ResourceNode,
   StepNode,
@@ -220,6 +219,70 @@ export interface RunStateSection {
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * 编译时按节点判定状态：
+ * - runtime+entry 齐 → ready；
+ * - 缺 runtime/entry/requirements → needs-install；
+ * - 无 runtime/entry → prompt-only；
+ * 状态进计划输出，不改图。
+ */
+export type NodePlanStatus = 'ready' | 'needs-install' | 'prompt-only'
+
+/** 编译器（纯函数）的产物。 */
+export interface PlanResult {
+  plan: string
+  problems: ValidationProblem[]
+  /** 规范化计划 sha256 前 12 位。 */
+  planHash?: string
+  /** 编译时按节点判定状态（ready / needs-install / prompt-only）。不改图。 */
+  nodeStates?: Record<string, NodePlanStatus>
+}
+
+/**
+ * 编译时按节点判定就绪状态。纯函数，不改图。
+ */
+export function deriveNodePlanStatus(node: StepNode): NodePlanStatus {
+  const data = node.data
+  const hasRuntime = typeof data.runtime === 'string' && data.runtime.trim().length > 0
+  const hasEntry = typeof data.entry === 'string' && data.entry.trim().length > 0
+  const hasRequirements = Array.isArray(data.requirements) && data.requirements.length > 0
+
+  // 无 runtime/entry（且未声明 requirements）→ prompt-only
+  if (!hasRuntime && !hasEntry && !hasRequirements) {
+    return 'prompt-only'
+  }
+
+  // runtime+entry 齐且无未满足的 requirements → ready
+  if (hasRuntime && hasEntry && !hasRequirements) {
+    return 'ready'
+  }
+
+  // 缺 runtime/entry/requirements → needs-install
+  return 'needs-install'
+}
+
+/**
+ * 提取全图步骤节点的就绪状态映射（不改图）。
+ */
+export function deriveGraphNodeStates(document: WorkflowDocument): Record<string, NodePlanStatus> {
+  const states: Record<string, NodePlanStatus> = {}
+  for (const node of document.nodes) {
+    if (isStep(node)) {
+      states[node.id] = deriveNodePlanStatus(node)
+    }
+  }
+  return states
+}
+
+/**
+ * 对规范化计划算 sha256 前 12 位，写 planHash。
+ */
+export function planHashOf(plan: string): string {
+  if (typeof plan !== 'string' || plan === '') return ''
+  const normalized = plan.replace(/\r\n/gu, '\n')
+  return createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12)
+}
+
+/**
  * 派发版：图 + 入参 → 派发计划文本。**纯函数，不碰磁盘。**
  *
  * 有**编译级**问题时返回 `plan: ''`（绝不返回一份残缺计划），`problems` 里是：
@@ -230,9 +293,12 @@ export function buildPlan(
   analysis: GraphAnalysis,
   options?: PlanOptions,
 ): PlanResult {
+  const nodeStates = deriveGraphNodeStates(facts.document)
   const problems = compileProblemsOf(facts, options)
-  if (problems.length > 0) return { plan: '', problems }
-  return { plan: renderPlan(facts, analysis, options, false), problems: [] }
+  if (problems.length > 0) return { plan: '', problems, planHash: '', nodeStates }
+  const plan = renderPlan(facts, analysis, options, false)
+  const planHash = planHashOf(plan)
+  return { plan, problems: [], planHash, nodeStates }
 }
 
 /**

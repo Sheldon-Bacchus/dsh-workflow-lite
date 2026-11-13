@@ -824,6 +824,18 @@ export function checkBindings(
     const tPort = edge.data?.targetPort?.trim()
     if (!sPort && !tPort) continue
 
+    if (Boolean(sPort) !== Boolean(tPort)) {
+      problems.push(
+        mk(
+          'compile',
+          'E_BINDING_HALF_SPECIFIED',
+          `连线 ${edge.id} 只指定了${sPort ? '源' : '目标'}端口；端口级绑定必须两端同时指定`,
+          { edge: edge.id },
+        ),
+      )
+      continue
+    }
+
     const sourceNode = nodeMap.get(idKey(edge.source))
     const targetNode = nodeMap.get(idKey(edge.target))
 

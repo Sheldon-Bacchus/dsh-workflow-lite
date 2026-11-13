@@ -17,6 +17,150 @@
   padding: 10px 8px 6px 14px;
 }
 
+.searchBox {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  margin: 0 10px 6px;
+  padding: 0 8px;
+  height: 28px;
+  border: 1px solid var(--wl-line);
+  border-radius: var(--wl-r-control);
+  background: var(--wl-fill);
+  color: var(--wl-text-3);
+  transition: border-color 120ms linear;
+}
+
+.searchBox:focus-within {
+  border-color: var(--wl-accent);
+}
+
+.searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--wl-text);
+  font: inherit;
+  font-size: var(--wl-fs-micro);
+  outline: none;
+}
+
+.searchInput::placeholder {
+  color: var(--wl-text-3);
+}
+
+.searchClear {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--wl-text-3);
+  cursor: pointer;
+  transition: color 120ms linear;
+}
+
+.searchClear:hover {
+  color: var(--wl-text);
+}
+
+.itemBadge {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: calc(4px * var(--wl-round, 1));
+  background: var(--wl-fill);
+  color: var(--wl-text-3);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.itemSub {
+  display: block;
+  font-size: var(--wl-fs-micro);
+  color: var(--wl-text-3);
+  line-height: 1.2;
+}
+
+.catalogStats {
+  flex: none;
+  margin: 0 10px 6px;
+  padding: 3px 8px;
+  border-radius: var(--wl-r-control);
+  background: var(--wl-fill);
+  font-size: var(--wl-fs-micro);
+  color: var(--wl-text-2);
+  line-height: 1.4;
+}
+
+.statsUnavailable {
+  color: var(--wl-danger);
+}
+
+.unavailableBox {
+  margin: 8px 10px;
+  padding: 10px;
+  border: 1px solid var(--wl-line);
+  border-radius: var(--wl-r-control);
+  background: var(--wl-fill);
+  font-size: var(--wl-fs-micro);
+}
+
+.unavailableHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--wl-danger);
+}
+
+.unavailableReason {
+  margin: 4px 0 0;
+  color: var(--wl-text-2);
+  line-height: 1.4;
+}
+
+.problemsBox {
+  margin: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--wl-line);
+  border-radius: var(--wl-r-control);
+  background: var(--wl-fill);
+  font-size: var(--wl-fs-micro);
+  color: var(--wl-text-2);
+}
+
+.problemsHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--wl-text);
+}
+
+.problemsList {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  list-style: disc;
+}
+
+.problemItem {
+  margin: 2px 0;
+  line-height: 1.4;
+}
+
+.problemKind {
+  font-family: var(--wl-font-mono, monospace);
+  color: var(--wl-text-3);
+}
+
 .title {
   font-size: var(--wl-fs-body);
   font-weight: 600;
@@ -228,11 +372,14 @@
   outline-offset: -2px;
 }
 
-.sectionToggle svg {
+.sectionToggle svg,
+.domainToggle svg {
+  flex: none;
   transition: transform 180ms var(--wl-ease);
 }
 
-.sectionToggle[aria-expanded="false"] svg {
+.sectionToggle[aria-expanded="false"] svg,
+.domainToggle[aria-expanded="false"] svg {
   transform: rotate(-90deg);
 }
 
@@ -277,13 +424,86 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sectionToggle svg {
+  .sectionToggle svg,
+  .domainToggle svg {
     transition: none;
   }
 
-  .group {
+  .group,
+  .domainGroup {
     animation: none;
   }
+}
+
+.domainHead {
+  display: flex;
+  align-items: center;
+  margin: 14px 0 2px;
+  padding-right: 2px;
+}
+
+.domainHead:first-child {
+  margin-top: 2px;
+}
+
+.domainToggle {
+  display: inline-flex;
+  flex: 1 1 auto;
+  gap: 4px;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: calc(6px * var(--wl-round, 1));
+  background: transparent;
+  color: var(--wl-text-3);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms linear,
+    color 120ms linear;
+}
+
+.domainToggle:hover {
+  background: var(--wl-hover);
+  color: var(--wl-text-2);
+}
+
+.domainToggle:focus-visible {
+  outline: 2px solid var(--wl-accent);
+  outline-offset: -2px;
+}
+
+.domainLabel {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domainCount {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: calc(9px * var(--wl-round, 1));
+  background: var(--wl-fill);
+  color: var(--wl-text-3);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  line-height: 16px;
+  text-align: center;
+}
+
+.domainGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 /* 步骤库里的「文件」：文件卡的颜色。 */
@@ -314,7 +534,14 @@
 }
 
 /* 瑞士：数量不要底色，只留数字。 */
-:global([data-look="swiss"]) .sectionCount {
+:global([data-look="swiss"]) .sectionCount,
+:global([data-look="swiss"]) .domainCount {
   padding: 0;
   background: none;
+}
+
+:global([data-look="swiss"]) .domainToggle {
+  color: var(--wl-text);
+  font-weight: 700;
+  letter-spacing: 0.1em;
 }

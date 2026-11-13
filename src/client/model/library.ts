@@ -7,16 +7,21 @@
  * @module @xiaoso/dsh-workflow-lite/client/model/library
  */
 
-import { presetAppearance } from '../../shared/appearance.ts'
+import { presetAppearance, type StepColor, type StepIcon } from '../../shared/appearance.ts'
 import type {
   Handoff,
   InputData,
   InputKind,
   NodeData,
+  NodePorts,
+  NodeResources,
+  NodeRuntime,
+  NodeSourceRef,
   WorkflowNode,
   WorkflowSettings,
 } from '../../shared/types.ts'
 import { INPUT_TYPE, NODE_TYPE, RESOURCE_TYPE } from '../../shared/types.ts'
+import type { CatalogSkillItem, CatalogToolItem } from '../../shared/wire.ts'
 import type { LocaleKey, T } from '../i18n.ts'
 import { COL_STEP, NODE_W } from './layout.ts'
 
@@ -26,14 +31,41 @@ export interface StepPreset {
   labelKey: LocaleKey
   descKey: LocaleKey
   promptKey: LocaleKey
+  /** 直接显示的中文名称（优先于 labelKey）。 */
+  label?: string
+  /** 直接显示的描述（优先于 descKey）。 */
+  desc?: string
+  /** 直接使用的提示词骨架（优先于 promptKey）。 */
+  prompt?: string
+  /** 图标 */
+  icon?: StepIcon
+  /** 颜色 */
+  color?: StepColor
+  /** 分类 */
+  category?: 'builtin' | 'bio' | 'cadd' | 'unclassified' | 'mcp' | 'dsh'
+  /** 来源 / 分组标签（如 Bio 技能、CADD 技能、DSH 核心、MCP 工具等） */
+  group?: string
   /** 产出契约；`false` = 显式声明不产出文件。 */
   output?: string | false
   /** 产出文件的生成规则（进计划的「产出要求」）。 */
   ruleKey?: LocaleKey
+  /** 技能声明的端口；缺省 = 未类型化节点，可展示不可连线。 */
+  ports?: NodePorts
+  /** 技能来源引用（带 12 位 sha256 标引与来源路径）。 */
+  sourceRef?: NodeSourceRef
+  /** 技能内容指纹与节点身份（prompt 第一行标引）；缺省 = 纯提示词卡。 */
+  marker?: string
+  /** 能力包执行声明；缺省 = 纯提示词。 */
+  runtime?: NodeRuntime
+  entry?: string
+  requirements?: string[]
+  resources?: NodeResources
+  /** 可执行技能默认走 WSL 按需后端。 */
+  runner?: 'win' | 'wsl' | 'docker' | 'remote'
 }
 
 /** 呈现顺序 = 一条常见主线的顺序。 */
-export const PRESETS: readonly StepPreset[] = [
+export const BUILTIN_PRESETS: readonly StepPreset[] = [
   {
     id: 'scan',
     labelKey: 'preset.scan.label',
@@ -41,6 +73,7 @@ export const PRESETS: readonly StepPreset[] = [
     promptKey: 'preset.scan.prompt',
     ruleKey: 'preset.scan.rule',
     output: 'scan-notes.md',
+    category: 'builtin',
   },
   {
     id: 'implement',
@@ -49,6 +82,7 @@ export const PRESETS: readonly StepPreset[] = [
     promptKey: 'preset.implement.prompt',
     ruleKey: 'preset.implement.rule',
     output: 'changes.md',
+    category: 'builtin',
   },
   {
     id: 'review',
@@ -57,6 +91,7 @@ export const PRESETS: readonly StepPreset[] = [
     promptKey: 'preset.review.prompt',
     ruleKey: 'preset.review.rule',
     output: 'review.md',
+    category: 'builtin',
   },
   {
     id: 'fix',
@@ -65,6 +100,7 @@ export const PRESETS: readonly StepPreset[] = [
     promptKey: 'preset.fix.prompt',
     ruleKey: 'preset.fix.rule',
     output: 'fix-notes.md',
+    category: 'builtin',
   },
   {
     id: 'report',
@@ -72,8 +108,95 @@ export const PRESETS: readonly StepPreset[] = [
     descKey: 'preset.report.desc',
     promptKey: 'preset.report.prompt',
     output: false,
+    category: 'builtin',
   },
 ]
+
+/** 技能名 → 引擎允许的 node_id（只留 [a-zA-Z0-9_.-]），并拼出首行标引。 */
+function markerOf(item: CatalogSkillItem): string | undefined {
+  if (item.digest12 === undefined) return undefined
+  const id = item.name.replace(/[^a-zA-Z0-9_.-]+/g, '-')
+  return `[dsh-bio:node=${id === '' ? 'skill' : id}@${item.digest12}]`
+}
+
+/**
+ * 注册表条目转步骤预设。
+ * 契约：label=技能名，desc=描述，prompt 用「使用 <name> 技能：<description>」模板，output: false。
+ */
+export function skillToPreset(item: CatalogSkillItem): StepPreset {
+  const safeId = item.id ? item.id.replace(/:/g, '-') : `skill-${item.name}`
+  const marker = markerOf(item)
+  const existing = PRESETS.find((p) => p.id === safeId)
+  if (existing !== undefined) {
+    existing.label = item.name
+    existing.desc = item.description
+    existing.prompt = `使用 ${item.name} 技能：${item.description}`
+    existing.group = item.source
+    if (item.ports !== undefined) existing.ports = item.ports
+    if (item.sourceRef !== undefined) existing.sourceRef = item.sourceRef
+    if (marker !== undefined) existing.marker = marker
+    if (item.runtime !== undefined) existing.runtime = item.runtime
+    if (item.entry !== undefined) existing.entry = item.entry
+    if (item.requirements !== undefined) existing.requirements = item.requirements
+    if (item.resources !== undefined) existing.resources = item.resources
+    if (item.runnable) existing.runner = 'wsl'
+    return existing
+  }
+  const preset: StepPreset = {
+    id: safeId,
+    labelKey: 'preset.implement.label',
+    descKey: 'preset.implement.desc',
+    promptKey: 'preset.implement.prompt',
+    label: item.name,
+    desc: item.description,
+    prompt: `使用 ${item.name} 技能：${item.description}`,
+    icon: 'sparkle',
+    color: 'teal',
+    output: false,
+    group: item.source,
+    ...(item.ports === undefined ? {} : { ports: item.ports }),
+    ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
+    ...(marker === undefined ? {} : { marker }),
+  }
+  PRESETS.push(preset)
+  return preset
+}
+
+/**
+ * 插件工具条目转步骤预设。
+ * 契约：label=工具名，desc=描述，prompt 用「调用工具 <name>：<description>」模板，output: false。
+ * 执行期由宿主工具运行时派发，画布只负责编排引用。
+ */
+export function toolToPreset(item: CatalogToolItem): StepPreset {
+  const safeId = item.id ? item.id.replace(/:/g, '-') : `tool-${item.name}`
+  const existing = PRESETS.find((p) => p.id === safeId)
+  if (existing !== undefined) {
+    existing.label = item.name
+    existing.desc = item.description
+    existing.prompt = `调用工具 ${item.name}：${item.description}`
+    existing.group = 'DSH 插件工具'
+    return existing
+  }
+  const preset: StepPreset = {
+    id: safeId,
+    labelKey: 'preset.implement.label',
+    descKey: 'preset.implement.desc',
+    promptKey: 'preset.implement.prompt',
+    label: item.name,
+    desc: item.description,
+    prompt: `调用工具 ${item.name}：${item.description}`,
+    icon: 'package',
+    color: 'violet',
+    category: 'dsh',
+    output: false,
+    group: 'DSH 插件工具',
+  }
+  PRESETS.push(preset)
+  return preset
+}
+
+/** 全体可用预设（包括内置基础主线及由技能目录动态生成的预设）。 */
+export const PRESETS: StepPreset[] = [...BUILTIN_PRESETS]
 
 /**
  * 右侧面板正在看步骤库里的哪一项（与画布上的选中互斥）。
@@ -113,20 +236,30 @@ export function inputData(t: T): InputData {
 
 /** 内置步骤实例化成节点的 `data`。 */
 export function presetData(preset: StepPreset, t: T): NodeData {
-  const look = presetAppearance(preset.id)
+  const rawPrompt = preset.prompt ?? t(preset.promptKey)
+  const prompt =
+    preset.marker !== undefined && !rawPrompt.startsWith(preset.marker)
+      ? `${preset.marker}\n\n${rawPrompt}`
+      : rawPrompt
+  const look =
+    preset.icon !== undefined && preset.color !== undefined
+      ? { icon: preset.icon, color: preset.color }
+      : presetAppearance(preset.id)
   return {
-    label: t(preset.labelKey),
-    description: t(preset.descKey),
-    icon: look.icon,
-    color: look.color,
-    prompt: t(preset.promptKey),
+    label: preset.label ?? t(preset.labelKey),
+    description: preset.desc ?? t(preset.descKey),
+    icon: preset.icon ?? look.icon,
+    color: preset.color ?? look.color,
+    prompt,
+    ...(preset.ports === undefined ? {} : { ports: preset.ports }),
+    ...(preset.sourceRef === undefined ? {} : { source: preset.sourceRef }),
     ...(preset.output === undefined
       ? {}
       : {
           output:
             typeof preset.output === 'string' && preset.ruleKey !== undefined
               ? [{ path: preset.output, rule: t(preset.ruleKey) }]
-              : preset.output,
+              : (preset.output as NodeData['output']),
         }),
   }
 }
@@ -222,7 +355,7 @@ export function starterGraph(t: T): {
     },
   ]
   const edges: ReturnType<typeof starterGraph>['edges'] = []
-  for (const preset of PRESETS) {
+  for (const preset of BUILTIN_PRESETS) {
     const [px, py] = at[preset.id] ?? [0, 0]
     const { output: _template, ...data } = presetData(preset, t)
     nodes.push({ id: preset.id, type: NODE_TYPE, position: { x: px, y: py }, data })

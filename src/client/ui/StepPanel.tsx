@@ -60,16 +60,15 @@ function PresetView(props: StepPanelProps & { id: string }): React.JSX.Element |
   if (preset === undefined) return null
   const data = presetData(preset, t)
   const prompt = data.prompt ?? ''
+  // 技能目录来的预设带真实来源；只有内置主线才配「内置」这个词。
+  const title = preset.label ?? t(preset.labelKey)
+  const badge = preset.group ?? t('step.builtin')
   return (
-    <aside
-      className={cx(ui.panel, css.panel)}
-      data-testid="wl-step-panel"
-      aria-label={t(preset.labelKey)}
-    >
+    <aside className={cx(ui.panel, css.panel)} data-testid="wl-step-panel" aria-label={title}>
       <header className={css.head}>
         <StepMark look={presetAppearance(preset.id)} size={16} />
-        <span className={css.headTitle}>{t(preset.labelKey)}</span>
-        <span className={css.badge}>{t('step.builtin')}</span>
+        <span className={css.headTitle}>{title}</span>
+        <span className={css.badge}>{badge}</span>
         <button
           type="button"
           className={cx(ui.btn, ui.icon, ui.small)}

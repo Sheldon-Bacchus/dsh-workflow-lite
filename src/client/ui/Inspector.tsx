@@ -130,6 +130,47 @@ export function Inspector(props: InspectorProps): React.JSX.Element | null {
 // 步骤
 // ─────────────────────────────────────────────────────────────
 
+/**
+ * 匹配首行标引：[dsh-bio:node=<id>@<digest12>]
+ * 将首行标引与正文拆分，使标引在编辑框中只读保护，防止误删或篡改。
+ */
+export function splitPromptMarker(rawPrompt: string): { marker?: string; body: string } {
+  const firstNewline = rawPrompt.search(/\r?\n/)
+  if (firstNewline === -1) {
+    if (/^\[dsh-bio:node=[^@\]\r\n]+@[^\]\r\n]+\]$/.test(rawPrompt.trim())) {
+      return { marker: rawPrompt.trim(), body: '' }
+    }
+    return { marker: undefined, body: rawPrompt }
+  }
+
+  const firstLine = rawPrompt.slice(0, firstNewline).trim()
+  if (!/^\[dsh-bio:node=[^@\]\r\n]+@[^\]\r\n]+\]$/.test(firstLine)) {
+    return { marker: undefined, body: rawPrompt }
+  }
+
+  let remainder = rawPrompt.slice(firstNewline)
+  if (remainder.startsWith('\r\n\r\n')) {
+    remainder = remainder.slice(4)
+  } else if (remainder.startsWith('\n\n')) {
+    remainder = remainder.slice(2)
+  } else if (remainder.startsWith('\r\n')) {
+    remainder = remainder.slice(2)
+  } else if (remainder.startsWith('\n')) {
+    remainder = remainder.slice(1)
+  }
+
+  return { marker: firstLine, body: remainder }
+}
+
+/**
+ * 组合标引与正文；若包含标引则标引始终锁定在第一行。
+ */
+export function joinPromptMarker(marker: string | undefined, body: string): string {
+  if (!marker) return body
+  if (body === '') return marker
+  return `${marker}\n\n${body}`
+}
+
 function NodePanel(props: InspectorProps & { node: StepNode }): React.JSX.Element {
   const { t, node, doc, analysis, onEdit, onSelect } = props
   const merge = (field: string): string => `${idKey(node.id)}:${field}`
@@ -142,6 +183,7 @@ function NodePanel(props: InspectorProps & { node: StepNode }): React.JSX.Elemen
   }, [node.id])
 
   const prompt = node.data.prompt ?? ''
+  const { marker: promptMarker, body: promptBody } = splitPromptMarker(prompt)
   const key = idKey(node.id)
   // 换选中的东西：旧内容滑出、新内容按画布上的左右滑进来（面板按选中项挂键，见 useSwap）。
   const swap = useSwap<HTMLElement>(key, node.position.x, EDIT_VIEW)
@@ -183,18 +225,85 @@ function NodePanel(props: InspectorProps & { node: StepNode }): React.JSX.Elemen
           }
           onBlur={props.onSeal}
         />
+
+        {promptMarker && (
+          <div
+            data-testid="wl-prompt-marker"
+            style={{
+              padding: '6px 8px',
+              borderRadius: 'calc(6px * var(--wl-round, 1))',
+              background: 'var(--wl-hover)',
+              border: '1px solid var(--wl-line, rgba(255, 255, 255, 0.15))',
+              fontSize: 'var(--wl-fs-micro, 11px)',
+              lineHeight: 1.4,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 2,
+              }}
+            >
+              <span style={{ color: 'var(--wl-text-3)' }}>首行标引（只读）</span>
+              <span
+                style={{
+                  fontSize: '10px',
+                  color: 'var(--wl-primary, #6366f1)',
+                  fontFamily: 'var(--wl-mono)',
+                }}
+              >
+                只读保护
+              </span>
+            </div>
+            <code
+              data-testid="wl-prompt-marker-code"
+              style={{
+                display: 'block',
+                fontFamily: 'var(--wl-mono, monospace)',
+                fontSize: '11px',
+                color: 'var(--wl-text)',
+                wordBreak: 'break-all',
+                userSelect: 'all',
+              }}
+            >
+              {promptMarker}
+            </code>
+          </div>
+        )}
+
         <PreviewCard
           t={t}
           label={t('ins.prompt')}
-          text={prompt}
+          text={promptMarker ? promptBody : prompt}
           name={titleOf(node, node.id)}
           badge={<StepMark look={lookOf(node.id, node.data)} size={15} />}
-          meta={`${t('ins.prompt')} · ${[...prompt].length} ${t('ins.chars')}`}
+          meta={`${t('ins.prompt')} · ${[...(promptMarker ? promptBody : prompt)].length} ${t('ins.chars')}`}
           copyLabel={t('run.copyPrompt')}
           desktop={undefined}
           testId="wl-ins-prompt-card"
           lines={6}
-          help={t('ins.promptHint')}
+          help={
+            promptMarker ? (
+              <>
+                {t('ins.promptHint')}
+                <span
+                  data-testid="wl-prompt-marker-hint"
+                  style={{
+                    display: 'block',
+                    marginTop: 3,
+                    color: 'var(--wl-text-3)',
+                    fontSize: 'var(--wl-fs-micro, 11px)',
+                  }}
+                >
+                  首行标引已锁定保护，编辑区仅修改正文。
+                </span>
+              </>
+            ) : (
+              t('ins.promptHint')
+            )
+          }
           autoEdit={props.focusPrompt}
           edit={{
             placeholder: t('ins.promptPlaceholder'),
@@ -203,11 +312,12 @@ function NodePanel(props: InspectorProps & { node: StepNode }): React.JSX.Elemen
               onEdit({
                 type: 'patchNode',
                 id: node.id,
-                patch: { prompt: value },
+                patch: { prompt: joinPromptMarker(promptMarker, value) },
                 merge: merge('prompt'),
               }),
             onSeal: props.onSeal,
           }}
+          note={promptMarker ? `首行标引：${promptMarker}` : undefined}
         />
 
         <StepPortsField
@@ -772,13 +882,86 @@ export interface EdgePortsFieldProps {
  */
 export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | null {
   const { edge, source, target, onEdit, subtypes } = props
+  const currentSourcePort = edge.data?.sourcePort ?? ''
+  const currentTargetPort = edge.data?.targetPort ?? ''
+
+  const [draftSource, setDraftSource] = useState(currentSourcePort)
+  const [draftTarget, setDraftTarget] = useState(currentTargetPort)
+
+  // 外部状态变化（如撤销/重做、切换连线）时同步草稿；hooks 必须在任何提前返回之前
+  useEffect(() => {
+    setDraftSource(currentSourcePort)
+    setDraftTarget(currentTargetPort)
+  }, [edge.id, currentSourcePort, currentTargetPort])
+
   if (!source || !target || !isStep(source) || !isStep(target)) return null
   const sourceOutputs = source.data.ports?.outputs ?? []
   const targetInputs = target.data.ports?.inputs ?? []
   if (sourceOutputs.length === 0 && targetInputs.length === 0) return null
 
-  const currentSourcePort = edge.data?.sourcePort ?? ''
-  const currentTargetPort = edge.data?.targetPort ?? ''
+  const handleSourceChange = (val: string) => {
+    if (!val) {
+      // 联动清空：两边都空，提交落盘清空
+      setDraftSource('')
+      setDraftTarget('')
+      onEdit({
+        type: 'setEdgePorts',
+        id: edge.id,
+        sourcePort: undefined,
+        targetPort: undefined,
+      })
+      return
+    }
+
+    setDraftSource(val)
+    if (draftTarget && targetInputs.some((p) => p.name === draftTarget)) {
+      // 两端均已合法选定，成对提交落盘
+      onEdit({
+        type: 'setEdgePorts',
+        id: edge.id,
+        sourcePort: val,
+        targetPort: draftTarget,
+      })
+    }
+    // 若目标端口未选定，不得落盘半指定边，仅更新本地草稿并联动提示
+  }
+
+  const handleTargetChange = (val: string) => {
+    if (!val) {
+      // 联动清空：两边都空，提交落盘清空
+      setDraftSource('')
+      setDraftTarget('')
+      onEdit({
+        type: 'setEdgePorts',
+        id: edge.id,
+        sourcePort: undefined,
+        targetPort: undefined,
+      })
+      return
+    }
+
+    setDraftTarget(val)
+    if (draftSource && sourceOutputs.some((p) => p.name === draftSource)) {
+      // 两端均已合法选定，成对提交落盘
+      onEdit({
+        type: 'setEdgePorts',
+        id: edge.id,
+        sourcePort: draftSource,
+        targetPort: val,
+      })
+    }
+    // 若源端口未选定，不得落盘半指定边，仅更新本地草稿并联动提示
+  }
+
+  const isHalfSpecified = Boolean(draftSource) !== Boolean(draftTarget)
+  const isFullyBound = Boolean(draftSource) && Boolean(draftTarget)
+
+  const selectedSourcePortObj = sourceOutputs.find((p) => p.name === draftSource)
+  const selectedTargetPortObj = targetInputs.find((p) => p.name === draftTarget)
+  const isTypeCompatible =
+    selectedSourcePortObj &&
+    selectedTargetPortObj &&
+    portTypesCompatible(selectedSourcePortObj.type, selectedTargetPortObj.type, subtypes)
 
   return (
     <section className={css.field} data-testid="wl-edge-ports">
@@ -794,7 +977,7 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
             aria-label="源端口"
             data-testid="wl-edge-source-port-select"
             className={ui.input}
-            value={currentSourcePort}
+            value={draftSource}
             style={{
               fontSize: 'var(--wl-fs-meta, 12px)',
               padding: '4px 8px',
@@ -803,15 +986,7 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
               color: 'var(--wl-text)',
               border: '1px solid var(--wl-line, rgba(255, 255, 255, 0.15))',
             }}
-            onChange={(e) => {
-              const val = e.currentTarget.value
-              onEdit({
-                type: 'setEdgePorts',
-                id: edge.id,
-                sourcePort: val || undefined,
-                targetPort: currentTargetPort || undefined,
-              })
-            }}
+            onChange={(e) => handleSourceChange(e.currentTarget.value)}
           >
             <option value="">-- 未指定（回落节点级）--</option>
             {sourceOutputs.map((p) => (
@@ -830,7 +1005,7 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
             aria-label="目标端口"
             data-testid="wl-edge-target-port-select"
             className={ui.input}
-            value={currentTargetPort}
+            value={draftTarget}
             style={{
               fontSize: 'var(--wl-fs-meta, 12px)',
               padding: '4px 8px',
@@ -839,15 +1014,7 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
               color: 'var(--wl-text)',
               border: '1px solid var(--wl-line, rgba(255, 255, 255, 0.15))',
             }}
-            onChange={(e) => {
-              const val = e.currentTarget.value
-              onEdit({
-                type: 'setEdgePorts',
-                id: edge.id,
-                sourcePort: currentSourcePort || undefined,
-                targetPort: val || undefined,
-              })
-            }}
+            onChange={(e) => handleTargetChange(e.currentTarget.value)}
           >
             <option value="">-- 未指定（回落节点级）--</option>
             {targetInputs.map((p) => (
@@ -858,7 +1025,37 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
           </select>
         </div>
 
-        {currentSourcePort && currentTargetPort && (
+        {isHalfSpecified && (
+          <div
+            data-testid="wl-edge-ports-hint"
+            style={{
+              fontSize: 'var(--wl-fs-micro, 11px)',
+              color: 'var(--wl-warning, #f59e0b)',
+              marginTop: 2,
+              lineHeight: 1.4,
+            }}
+          >
+            {draftSource
+              ? `需成对指定：已选源端口「${draftSource}」，请同时选择目标端口以完成绑定（未成对前不落盘）。`
+              : `需成对指定：已选目标端口「${draftTarget}」，请同时选择源端口以完成绑定（未成对前不落盘）。`}
+          </div>
+        )}
+
+        {isFullyBound && !isTypeCompatible && (
+          <div
+            data-testid="wl-edge-ports-incompatible"
+            style={{
+              fontSize: 'var(--wl-fs-micro, 11px)',
+              color: 'var(--wl-warning, #f59e0b)',
+              marginTop: 2,
+            }}
+          >
+            类型提示：<code>{selectedSourcePortObj?.type}</code> 与{' '}
+            <code>{selectedTargetPortObj?.type}</code> 可能不兼容
+          </div>
+        )}
+
+        {isFullyBound && (
           <div
             data-testid="wl-edge-ports-status"
             style={{
@@ -867,7 +1064,37 @@ export function EdgePortsField(props: EdgePortsFieldProps): React.JSX.Element | 
               marginTop: 2,
             }}
           >
-            已绑定：<code>{currentSourcePort}</code> → <code>{currentTargetPort}</code>
+            已绑定：<code>{draftSource}</code> → <code>{draftTarget}</code>
+          </div>
+        )}
+
+        {(isFullyBound || isHalfSpecified) && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+            <button
+              type="button"
+              data-testid="wl-edge-ports-clear-btn"
+              style={{
+                fontSize: '11px',
+                padding: '2px 8px',
+                borderRadius: 'calc(4px * var(--wl-round, 1))',
+                background: 'transparent',
+                border: '1px solid var(--wl-line, rgba(255, 255, 255, 0.2))',
+                color: 'var(--wl-text-2)',
+                cursor: 'pointer',
+              }}
+              onClick={() => {
+                setDraftSource('')
+                setDraftTarget('')
+                onEdit({
+                  type: 'setEdgePorts',
+                  id: edge.id,
+                  sourcePort: undefined,
+                  targetPort: undefined,
+                })
+              }}
+            >
+              清空端口绑定（回落节点级）
+            </button>
           </div>
         )}
       </div>

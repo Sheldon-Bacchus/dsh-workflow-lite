@@ -28,6 +28,7 @@ import type { StateEdit } from '../shared/runState.ts'
 import type { SkillBrowseRequest, SkillBuildRequest, SkillMeta } from '../shared/skillPack.ts'
 import type { MemoryType, NodeData } from '../shared/types.ts'
 import {
+  type CatalogToolItem,
   endpointName,
   type GraphLoadResponse,
   type LineFilter,
@@ -36,6 +37,8 @@ import {
   WORKFLOW_LITE_ENDPOINTS,
   type WorkflowLiteEndpoint,
 } from '../shared/wire.ts'
+import { BUCKETS, listSkillCatalog } from './catalog/skillCatalog.ts'
+import { GALAXY_FASTP_ITEM } from './catalog/galaxyFastp.ts'
 import { listHostDir, listSkills, readSkill, type SkillViewer } from './hostFs.ts'
 import { exportPack, type PackDeps, scanPack } from './pack/exporter.ts'
 import { applyPack, inspectPack } from './pack/importer.ts'
@@ -87,6 +90,8 @@ export interface RpcDeps {
   runs: RunService
   /** 看 DSH 的 skill（选 Skill、预览 SKILL.md 用）；没给就当没装 skill 服务。 */
   skills?: SkillViewer
+  /** 步骤库的插件工具目录；没给、或回了 undefined，都当宿主没暴露 ctx.tools（分区回 unavailable）。 */
+  catalogTools?: () => CatalogToolItem[] | undefined
   /** 「设置」页：DSH 的设置服务（不在时回 `undefined`，页面只读）与活配置的现值。 */
   config: { port: () => SettingsPort | undefined; live: LiveValues }
   /** 导入导出：skill 装到哪（`~/.agents/skills`）、插件版本（写进清单）、文档级校验（导出成 skill 时用）。 */
@@ -941,6 +946,49 @@ async function dispatch(
           ...(session === undefined ? {} : { session }),
         }),
       )
+    }
+
+    case 'catalog/skills': {
+      const input = asRecord(payload)
+      const cwd = optionalString(input, 'cwd')
+      const session = optionalString(input, 'session')
+      const catalog = await listSkillCatalog(deps.skills, {
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(session === undefined ? {} : { session }),
+      })
+      if (catalog.available) {
+        // Galaxy 工具作为独立来源并入同一目录；第一条是 fastp（46 入 / 7 出）。
+        catalog.items.push(GALAXY_FASTP_ITEM)
+        catalog.items.sort((a, b) => {
+          const byBucket = BUCKETS.indexOf(a.bucket) - BUCKETS.indexOf(b.bucket)
+          return byBucket !== 0 ? byBucket : a.name.localeCompare(b.name)
+        })
+        catalog.total = catalog.items.length
+        catalog.raw = catalog.raw + 1
+        let targetBucket = catalog.buckets.find((b) => b.key === GALAXY_FASTP_ITEM.bucket)
+        if (targetBucket === undefined) {
+          targetBucket = { key: GALAXY_FASTP_ITEM.bucket, count: 0 }
+          catalog.buckets.push(targetBucket)
+        }
+        targetBucket.count = targetBucket.count + 1
+        catalog.buckets.sort((a, b) => BUCKETS.indexOf(a.key) - BUCKETS.indexOf(b.key))
+      }
+      return ok(catalog)
+    }
+
+    case 'catalog/tools': {
+      const provider = deps.catalogTools
+      const items = provider?.()
+      if (items === undefined) {
+        return ok({
+          available: false,
+          reason: '宿主未提供工具目录（ctx.tools 不可用）',
+          total: 0,
+          items: [],
+          problems: [{ kind: 'no-tool-runtime', message: 'ctx.tools 不可用，插件工具目录为空' }],
+        })
+      }
+      return ok({ available: true, total: items.length, items, problems: [] })
     }
 
     case 'host/skill': {
