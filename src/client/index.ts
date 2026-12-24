@@ -15,6 +15,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { createDesktop, type DesktopFilesRemote } from './app/desktop.ts'
 import {
@@ -28,6 +29,7 @@ import { createSidebarEntry } from './app/sidebarEntry.ts'
 import { registerHostEntries } from './hostEntries.ts'
 import { en, NS, zh } from './i18n.ts'
 import { createWorkflowLiteRpc, requireRpcCarrier } from './rpc.ts'
+import { RunDecisionsGlobal } from './ui/run/RunDecisionsGlobal.tsx'
 import { WorkflowView, type WorkflowViewInjected } from './ui/shell/WorkflowView.tsx'
 
 /** 视图需要的三个客户端服务。 */
@@ -76,6 +78,19 @@ export function apply(ctx: ClientContext): void {
   })
 
   registerHostEntries(ctx, { rpc, sessions, desktop, entry: createSidebarEntry() })
+
+  // 全局待决定提示：挂在应用外壳的 overlay 槽位上，任何视图/右栏状态下都能看到。
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'workflow-lite.global-decisions',
+        locale: NS,
+        inject: () => ({ rpc }),
+      },
+      RunDecisionsGlobal,
+    ),
+  )
 
   ctx.slots.inject('conversation.view', () =>
     ctx.slots.register(

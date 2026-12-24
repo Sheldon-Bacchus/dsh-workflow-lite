@@ -8,7 +8,7 @@
 
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { DisplaySpec } from '../../shared/display.ts'
-import { NODE_STATUSES, RUN_STATUSES } from '../../shared/runState.ts'
+import { DECISION_CHOICES, NODE_STATUSES, RUN_STATUSES } from '../../shared/runState.ts'
 import type { ExecutionMode, Handoff, InputAnswer, ReusePolicy } from '../../shared/types.ts'
 import { type Action, INPUT_KINDS } from '../../shared/types.ts'
 import type { NodePatch, StatePatch } from '../runs/runProgress.ts'
@@ -49,6 +49,7 @@ export interface WorkflowLiteArgs {
   note?: string
   nodes?: NodePatchArgs[]
   log?: string
+  decision?: DecisionArgs
   input?: InputArgs
   answers?: AnswerArgs[]
   fire?: string
@@ -92,6 +93,14 @@ export interface WorkflowLiteArgs {
   replace?: boolean
   import?: ImportArgs
   skill?: SkillArgs
+}
+
+/** state 的 decision：用户对失败步骤的决定（与参数声明同构）。 */
+export interface DecisionArgs {
+  node?: string
+  round?: number
+  choice?: string
+  note?: string
 }
 
 /** import_workflow 的 import（与参数声明同构）。 */
@@ -278,6 +287,34 @@ export function statePatchOf(args: WorkflowLiteArgs): StatePatch | string {
   }
   if (args.note !== undefined) patch.note = args.note
   if (args.log !== undefined) patch.log = args.log
+  if (args.decision !== undefined) {
+    if (
+      typeof args.decision !== 'object' ||
+      args.decision === null ||
+      Array.isArray(args.decision)
+    ) {
+      return 'decision 要写成 { node, round, choice, note }'
+    }
+    const raw = args.decision
+    if (typeof raw.node !== 'string' || raw.node === '') return 'decision.node 要写步骤 id'
+    const choice = DECISION_CHOICES.find((candidate) => candidate === raw.choice)
+    if (choice === undefined) {
+      return `decision.choice 不认识：${String(raw.choice)}（可选：${DECISION_CHOICES.join(' / ')}）`
+    }
+    if (
+      raw.round !== undefined &&
+      (typeof raw.round !== 'number' || !Number.isInteger(raw.round) || raw.round < 1)
+    ) {
+      return 'decision.round 必须是从 1 起的整数（哪一轮的失败）'
+    }
+    if (raw.note !== undefined && typeof raw.note !== 'string') return 'decision.note 必须是文字'
+    patch.decision = {
+      node: raw.node,
+      choice,
+      ...(raw.round === undefined ? {} : { round: raw.round }),
+      ...(raw.note === undefined ? {} : { note: raw.note }),
+    }
+  }
   if (args.nodes !== undefined) {
     if (!Array.isArray(args.nodes)) return 'nodes 要写成 [{ id, status, summary, … }]'
     const nodes: Record<string, NodePatch> = {}

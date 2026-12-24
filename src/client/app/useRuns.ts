@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isStep } from '../../shared/model.ts'
 import {
+  type DecisionChoice,
   type InstanceSummary,
   type InstanceView,
   isoNow,
@@ -33,6 +34,7 @@ import {
   setNodeStatus,
   valueAt,
 } from '../model/runDraft.ts'
+import { RUN_DECIDED_EVENT } from '../model/runEvents.ts'
 import type { SideHistory } from '../model/runHistory.ts'
 import { shareSame } from '../model/samePlain.ts'
 import { errorCode, errorMessage, type WorkflowLiteRpc, WorkflowLiteRpcError } from '../rpc.ts'
@@ -197,6 +199,13 @@ export interface Run {
   notify: boolean
   setNotify(notify: boolean): void
   saving: boolean
+  /** 正在提交一次失败决定：按钮先别让再点。 */
+  deciding: boolean
+  /**
+   * 对失败步骤的决定：继续 / 重试 / 停止。不走草稿：直接落盘、按口径改状态并通知模型；
+   * 同一个决定重复点不会重复生效。回执：这次成功提交（或本来就是同一个决定）为真。
+   */
+  decide(node: string, round: number, choice: DecisionChoice): Promise<boolean>
   error: string | null
   toast: RunToast | null
   /** 在实例视图底部弹一句话。 */
@@ -277,6 +286,8 @@ export function useRun(
   const [conflicts, setConflicts] = useState<DraftConflict[]>([])
   const [overwritten, setOverwritten] = useState<string[][]>([])
   const [saving, setSaving] = useState(false)
+  const [deciding, setDeciding] = useState(false)
+  const decidingRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<RunToast | null>(null)
   const mtime = useRef<number | undefined>(undefined)
@@ -546,7 +557,9 @@ export function useRun(
               ? t('run.savedQuiet')
               : result.notified
                 ? t('run.savedNotified')
-                : t('run.savedPending'),
+                : result.noticeTo === undefined
+                  ? t('run.savedNoSession')
+                  : t('run.savedPending'),
         )
         await load(true)
         onSaved?.()
@@ -570,6 +583,44 @@ export function useRun(
     [rpc, id, session, note, notify, saving, flash, t, load, onSaved, resetDraft],
   )
 
+  const decide = useCallback(
+    async (node: string, round: number, choice: DecisionChoice): Promise<boolean> => {
+      if (decidingRef.current) return false
+      decidingRef.current = true
+      setDeciding(true)
+      try {
+        const result = await rpc.call('run/decide', {
+          id,
+          ...(session === undefined ? {} : { session }),
+          decision: { node, round, choice },
+        })
+        flash(
+          'ok',
+          result.replayed === true
+            ? t('run.decideReplay')
+            : result.notified
+              ? t('run.decideNotified')
+              : result.noticeTo === undefined
+                ? t('run.decideNoSession')
+                : t('run.decidePending'),
+        )
+        await load(true)
+        onSaved?.()
+        return true
+      } catch (caught) {
+        if (errorCode(caught) === 'conflict') await load(true)
+        flash('error', errorMessage(caught))
+        return false
+      } finally {
+        decidingRef.current = false
+        setDeciding(false)
+        // 任意界面提交决定后，让全局待决定提示立即回读，不等轮询周期。
+        if (typeof window !== 'undefined') window.dispatchEvent(new Event(RUN_DECIDED_EVENT))
+      }
+    },
+    [rpc, id, session, flash, t, load, onSaved],
+  )
+
   const shown = useMemo(() => (base === null ? null : applyDraft(base, draft)), [base, draft])
   const draftHistory = useMemo<SideHistory>(
     () => ({ past: stacks.past.length, future: stacks.future.length, seq: stacks.seq }),
@@ -588,6 +639,8 @@ export function useRun(
     notify,
     setNotify,
     saving,
+    deciding,
+    decide,
     error,
     toast,
     flash,

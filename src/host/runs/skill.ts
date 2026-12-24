@@ -18,7 +18,7 @@ const DESCRIPTION =
   'workflow-lite 工作流实例的运行状态：用 workflow_lite 的 state 动作记进度，字段含义、什么时候记、中断后怎么接着跑。'
 
 const WHEN_TO_USE =
-  '执行一个开了「记录运行状态」的工作流（计划末尾有「运行状态」段）、要记进度或恢复、中途停下来等用户确认（微停）、state 报错看不懂、或收到「用户修改了运行状态 / 图」的通知时。'
+  '执行一个开了「记录运行状态」的工作流（计划末尾有「运行状态」段）、要记进度或恢复、中途停下来等用户确认（微停）、步骤失败后问用户怎么办（继续 / 重试 / 停止）、state 报错看不懂、或收到「用户修改了运行状态 / 图」的通知时。'
 
 const CONTENT = `# 工作流运行状态（workflow-lite）
 
@@ -43,6 +43,7 @@ const CONTENT = `# 工作流运行状态（workflow-lite）
 | note | 整体的一句说明：waiting 写等什么，failed / cancelled 写原因；空串 = 清掉 |
 | nodes | 要改的步骤列表，每项 \`{ id, status, summary, outputs, verdict, error, by }\`，只写要改的字段 |
 | log | 往流水追加一条说明 |
+| decision | 用户对失败步骤的决定，单独提交：\`{ node, round?, choice, note? }\`；\`choice\` = \`continue\` 继续 / \`retry\` 重试 / \`stop\` 停止（见「步骤失败」） |
 
 步骤的字段：
 
@@ -71,7 +72,7 @@ summary、verdict、error、by 写空串 = 清掉；outputs 给空列表 = 清�
 |---|---|
 | 开始执行 | \`status: running\` |
 | 派发一个步骤之前 | 它 \`status: running\` |
-| 步骤做完 | \`status: done\` + summary + outputs（+ verdict）；失败 \`status: failed\` + error |
+| 步骤做完 | \`status: done\` + summary + outputs（+ verdict）；失败 \`status: failed\` + error（插件会把整体停到 waiting 并回 pendingDecisions，接着问用户，见下一节） |
 | 分支没走到的步骤 | \`status: skipped\` |
 | 循环回到某个步骤 | 它重新 \`status: running\`（插件算新的一轮，上一轮的结论留在流水里） |
 | 微停的步骤做完 / 要等用户 | 这一步和整体都 \`status: waiting\` + 整体 note 写等什么；用户确认后这一步 \`done\`、整体改回 \`running\`，再往下做 |
@@ -122,11 +123,38 @@ summary、verdict、error、by 写空串 = 清掉；outputs 给空列表 = 清�
 - **整体 \`waiting\` 不算结束**：结束只认 \`done\` / \`failed\` / \`cancelled\`。所以挂着「上次执行未结束时」跳过 / 排队的触发卡片，微停期间会一直跳过或排队。
 - 用户明确说不必停、或者这次就是要一口气跑完，照用户的意思把整体改回 \`running\` 接着做；不要自己把图里的检查点删掉。
 
+## 步骤失败：先问用户，再按决定走
+
+步骤失败时记 \`status: failed\` + \`error\` 就够了：插件检测到有失败步骤还没决定，会自动把整体改成 \`waiting\`（note 空着会补一句），并在返回的 \`pendingDecisions\` 里列出等决定的步骤——\`next\` 也是空的。**这时先别改别的步骤、别往下做**，把失败原因和选项告诉用户，等他选：
+
+- \`continue\` 继续：下游接着做，这一步保留 failed（不用改它的状态）；
+- \`retry\` 重试：这一步改回 pending，下一轮重新做（清掉上一轮的失败痕迹）；
+- \`stop\` 停止：整体改成 cancelled，后面不再做。
+
+用户答复后，用 \`state\` 单独提交决定（不要和 status / note / nodes / log 写在同一个调用里；\`round\` 缺省 = 当前这一轮）：
+
+\`\`\`json
+{"action": "state", "instance": "<实例 id>", "decision": {"node": "fix", "choice": "retry", "note": "用户：按新方案再修一次"}}
+\`\`\`
+
+插件会记一条 \`decision\` 流水，并按选择更新状态后返回新的 \`status\` / \`next\`：
+
+- 还有别的失败步骤没决定时，整体保持 \`waiting\`，\`pendingDecisions\` 会列出剩下的；
+- 都决定了，retry / continue 后整体回到 \`running\`，照返回的 \`next\` 接着做；
+- 同一个决定重复提交（同 node / round / choice）是幂等的，不会重复记；换成另一个 choice 会报 conflict；
+- 决定已经记下后用户又改了主意（比如选了继续之后要重做、跳过某步），就在画布上改，或按用户意思用 \`state\` 改步骤状态（插件按新的意思走）；还在等决定时不要直接改，用 \`decision\` 提交用户的选择。
+
+中途被打断后 \`resume\`：返回的 \`progress\` 里同样带 \`pendingDecisions\`，\`next\` 为空——先问用户、提交决定，再继续。
+
+只有 \`pendingDecisions\` 为空、\`next\` 有内容时才接着做；不要自己替用户选 retry / continue / stop，也不要在等待期间把整体改成 done / failed。
+
 ## 常见错误
 
 - verdict 不在出边的条件里，或有条件出边的步骤 done 了没写 verdict；
 - failed 没写 error；
 - 整体 done 了却还有 running / waiting 的步骤；
+- 步骤失败后没有等用户决定就改别的步骤 / 把整体改成 done：插件会停在 waiting、\`next\` 为空，先看 \`pendingDecisions\`；
+- 提交 \`decision\` 时还带 status / note / nodes / log：会被拒绝，decision 单独提交；
 - 微停的步骤用户还没说继续就改成 done、往下派了；
 - 把文件节点写进 nodes（文件不记状态）；步骤 id 大小写和图里不一致。
 
@@ -135,6 +163,7 @@ summary、verdict、error、by 写空串 = 清掉；outputs 给空列表 = 清�
 1. 调用 \`workflow_lite\` 的 \`resume\`（不给 instance 就是本会话当前的实例）：它重建计划、给出进度摘要 \`progress\`：
    - \`last\`：最后执行的步骤（做完了、下游还没接上的；带轮次、判定）；
    - \`next\`：接下来该做的步骤，每项 \`{ node, round, reason, from, loop }\`——\`reason\` 是 \`interrupted\`（停在 running，被打断）/ \`flow\`（上游交过来；\`loop\` 表示循环回到这一步）/ \`start\`（入口还没开始）/ \`reset\`（被改回 pending）/ \`pinned\`（用户指定）；
+   - \`pendingDecisions\`：失败的步骤等用户决定（\`{ node, round, choices }\`）；有它时 \`next\` 为空，先问用户、再用 \`decision\` 提交（见「步骤失败」）；
    - \`hint\`：上面两项的一句话说明。
 2. **照 \`next\` 接着做**，不要按清单顺序找第一个没完成的步骤：循环里每步都做过一轮、都是 done，那样会跳出环。\`next\` 是插件按图、各步骤的判定和流水的先后推出来的。
 3. 被打断的步骤重做这一轮（状态已经是 running，不用再改）；循环回到的步骤照常改成 running，插件算新的一轮。

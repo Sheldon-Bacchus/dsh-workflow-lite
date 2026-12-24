@@ -203,34 +203,49 @@ export function createWorkflowLiteHandler(
     const cap = deps.maxResultBytes()
 
     const session = sessionOf(exec)
-    // 用户在画布上改了状态、当时没送到模型的通知：随这次调用的返回值一起交给它。
-    const notices = deps.runs === undefined ? [] : await deps.runs.takeNotices(session.id)
-    const finish = (value: unknown, warnings?: ToolWarning[]): JsonValue => {
-      const withNotices =
-        notices.length === 0
-          ? value
-          : { ...(value as Record<string, unknown>), userNotices: notices }
+    const overCap = (bytes: number): JsonValue =>
+      toJsonValue({
+        error: {
+          code: 'invalid_args',
+          message: `返回内容 ${bytes} 字节，超过上限 ${cap}；请改用 read + node=<id> 逐个读`,
+        },
+      })
+    const finish = async (value: unknown, warnings?: ToolWarning[]): Promise<JsonValue> => {
       const withWarnings =
         warnings === undefined || warnings.length === 0
-          ? withNotices
-          : { ...(withNotices as Record<string, unknown>), warnings }
-      const serialized = JSON.stringify(withWarnings)
-      if (serialized !== undefined && serialized.length > cap) {
-        return toJsonValue({
-          error: {
-            code: 'invalid_args',
-            message: `返回内容 ${serialized.length} 字节，超过上限 ${cap}；请改用 read + node=<id> 逐个读`,
-          },
+          ? value
+          : { ...(value as Record<string, unknown>), warnings }
+      const baseline = JSON.stringify(withWarnings)
+      if (baseline !== undefined && baseline.length > cap) return overCap(baseline.length)
+      // 用户在画布上改了状态或做了决定、当时没送到模型的通知：随这次调用的返回值一起交给它。
+      // 先在写锁里估量再取：基线已经超限就不碰通知；带上通知会超限时一条都不取（留在索引里下次再带），
+      // 并照旧返回超限错误让模型改用 read 缩小结果。
+      const runs = deps.runs
+      if (runs === undefined || session.id === undefined) return toJsonValue(withWarnings)
+      if (!(await runs.hasPendingNotices(session.id))) return toJsonValue(withWarnings)
+      let combined = 0
+      const notices = await runs.takeNotices(session.id, (texts) => {
+        const serialized = JSON.stringify({
+          ...(withWarnings as Record<string, unknown>),
+          userNotices: texts,
         })
+        combined = serialized === undefined ? 0 : serialized.length
+        return combined > 0 && combined <= cap
+      })
+      if (notices.length === 0) {
+        return combined > cap ? overCap(combined) : toJsonValue(withWarnings)
       }
-      return toJsonValue(withWarnings)
+      return toJsonValue({
+        ...(withWarnings as Record<string, unknown>),
+        userNotices: notices,
+      })
     }
 
     switch (action) {
       case 'list': {
         const triggers =
           deps.triggers === undefined ? undefined : await triggerOverview(deps.triggers)
-        return finish({
+        return await finish({
           ...(await repository.list()),
           memories: await memoryIndex({ dataDir: deps.dataDir(), repository }),
           ...(triggers === undefined ? {} : { triggers }),
@@ -295,7 +310,7 @@ export function createWorkflowLiteHandler(
             ...(compile.length === 0 ? {} : { problems: compile }),
             warnings,
           }
-          return finish(result)
+          return await finish(result)
         }
         const node = load.document.nodes.find((candidate) => idKey(candidate.id) === idKey(nodeId))
         if (node === undefined) {
@@ -304,7 +319,7 @@ export function createWorkflowLiteHandler(
           })
         }
         if (isTrigger(node) && deps.triggers !== undefined) {
-          return finish(
+          return await finish(
             await readTrigger(deps.triggers, repository, name, node, args, Date.now()),
             warnings,
           )
@@ -322,7 +337,7 @@ export function createWorkflowLiteHandler(
             .sort((a, b) => compareByCodepoint(a.id, b.id)),
           warnings,
         }
-        return finish(result)
+        return await finish(result)
       }
 
       case 'check': {
@@ -346,7 +361,7 @@ export function createWorkflowLiteHandler(
             })),
           ].sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]),
         }
-        return finish(result)
+        return await finish(result)
       }
 
       case 'compile': {
@@ -396,7 +411,7 @@ export function createWorkflowLiteHandler(
             cwdOf(exec),
           )
           if (!outcome.ok) return errorValue(outcome)
-          return finish(outcome.result)
+          return await finish(outcome.result)
         }
         // 派发版：建一个工作流实例，按它出计划（和画布上点「执行」之后 resume 拿到的一样）。
         const outcome = await runs.compile({
@@ -409,13 +424,13 @@ export function createWorkflowLiteHandler(
           ...(typeof args.fire === 'string' && args.fire !== '' ? { fire: args.fire } : {}),
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'runs': {
         if (deps.runs === undefined) return noRuns()
         const list = await deps.runs.list(session.id, args.all === true || session.id === undefined)
-        return finish({ instances: list })
+        return await finish({ instances: list })
       }
 
       case 'resume': {
@@ -425,7 +440,7 @@ export function createWorkflowLiteHandler(
           session,
         )
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'state': {
@@ -440,7 +455,7 @@ export function createWorkflowLiteHandler(
           patch,
         )
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'create': {
@@ -448,7 +463,7 @@ export function createWorkflowLiteHandler(
         if (name === null) return missingWorkflow()
         const outcome = await repository.create(name)
         if (!outcome.ok) return errorValue(outcome)
-        return finish({ ...outcome.result, workflow: name })
+        return await finish({ ...outcome.result, workflow: name })
       }
 
       case 'write_node': {
@@ -466,7 +481,7 @@ export function createWorkflowLiteHandler(
           }
           const outcome = await repository.writeInput(name, input)
           if (!outcome.ok) return errorValue(outcome)
-          return finish(outcome.result)
+          return await finish(outcome.result)
         }
         const upsert: NodeUpsert = { id: args.node }
         if (args.content !== undefined) upsert.content = args.content
@@ -511,7 +526,7 @@ export function createWorkflowLiteHandler(
         if (args.color !== undefined) upsert.color = args.color
         const outcome = await repository.writeNode(name, upsert)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result, [
+        return await finish(outcome.result, [
           ...outcome.result.warnings,
           ...(await checkExecutor(deps, readExecutorChoice({ ...executor }))),
         ])
@@ -535,7 +550,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await repository.setLabel(name, args.node, args.label)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'delete_node': {
@@ -548,7 +563,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await repository.deleteNode(name, args.node)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'connect':
@@ -575,7 +590,7 @@ export function createWorkflowLiteHandler(
               )
             : await repository.disconnect(name, args.source, args.target, args.when)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'rename_workflow': {
@@ -588,7 +603,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await repository.rename(name, args.to)
         if (!outcome.ok) return errorValue(outcome)
-        return finish({ ...outcome.result, workflow: args.to })
+        return await finish({ ...outcome.result, workflow: args.to })
       }
 
       case 'delete_workflow': {
@@ -596,7 +611,7 @@ export function createWorkflowLiteHandler(
         if (name === null) return missingWorkflow()
         const outcome = await repository.remove(name)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'save_as_template': {
@@ -612,7 +627,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await saveNodeAsTemplate(deps, repository, name, args.node, args.to)
         if (!outcome.ok) return errorValue(outcome)
-        return finish({ changed: outcome.result, warnings: [] })
+        return await finish({ changed: outcome.result, warnings: [] })
       }
 
       case 'configure': {
@@ -647,7 +662,7 @@ export function createWorkflowLiteHandler(
           ...choice,
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result, [
+        return await finish(outcome.result, [
           ...outcome.result.warnings,
           ...(await checkChoice(deps, readSessionChoice({ ...choice }))),
         ])
@@ -673,7 +688,7 @@ export function createWorkflowLiteHandler(
           }
           const outcome = await writeMemoryCard(deps, name, args.memory)
           if (!outcome.ok) return errorValue(outcome)
-          return finish(outcome.result)
+          return await finish(outcome.result)
         }
         if ((args.node === undefined || args.node === '') && args.resource === undefined) {
           return errorValue({
@@ -689,7 +704,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await repository.writeResource(name, upsert)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result, [
+        return await finish(outcome.result, [
           ...outcome.result.warnings,
           ...mcpWarnings(deps, upsert.items ?? []),
         ])
@@ -764,7 +779,7 @@ export function createWorkflowLiteHandler(
           typeof launch === 'object' && launch !== null && !Array.isArray(launch)
             ? readSessionChoice(launch as Record<string, unknown>)
             : {}
-        return finish(
+        return await finish(
           {
             ...(written === undefined ? {} : written.result),
             trigger: { id: card.id, ...card.data },
@@ -795,7 +810,7 @@ export function createWorkflowLiteHandler(
             ? await testTrigger(deps.triggers, name, args.node, args)
             : await queueAction(deps.triggers, name, args.node, args.queue, args.fire)
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'decline': {
@@ -811,7 +826,7 @@ export function createWorkflowLiteHandler(
         }
         const outcome = await deps.triggers.decline(args.fire, args.reason ?? '')
         if (!outcome.ok) return errorValue(outcome)
-        return finish({ declined: args.fire, next: '已记下，这次不执行工作流；到这里结束。' })
+        return await finish({ declined: args.fire, next: '已记下，这次不执行工作流；到这里结束。' })
       }
 
       case 'dispatch': {
@@ -842,12 +857,12 @@ export function createWorkflowLiteHandler(
           signal: exec.signal ?? new AbortController().signal,
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'host_info': {
         const { sessions, triggers, config, executors, mcp } = deps
-        return finish(
+        return await finish(
           await hostInfo({
             ...(sessions === undefined ? {} : { catalog: () => sessions.catalog() }),
             ...(executors === undefined ? {} : { executors }),
@@ -868,7 +883,7 @@ export function createWorkflowLiteHandler(
           ...(args.trigger_switches === undefined ? {} : { triggers: args.trigger_switches }),
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'tag': {
@@ -881,7 +896,7 @@ export function createWorkflowLiteHandler(
           ...(args.tag_color === undefined ? {} : { color: args.tag_color }),
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       case 'export_workflow':
@@ -907,7 +922,7 @@ export function createWorkflowLiteHandler(
             ...(args.import ?? {}),
           })
           if (!outcome.ok) return errorValue(outcome)
-          return finish(outcome.result)
+          return await finish(outcome.result)
         }
         const name = requireWorkflow(args.workflow)
         if (name === null) return missingWorkflow()
@@ -919,7 +934,7 @@ export function createWorkflowLiteHandler(
             ...(args.versions === undefined ? {} : { versions: args.versions }),
           })
           if (!outcome.ok) return errorValue(outcome)
-          return finish(outcome.result)
+          return await finish(outcome.result)
         }
         const skill = args.skill ?? {}
         const outcome = await exportSkillTo(deps.pack(), {
@@ -933,7 +948,7 @@ export function createWorkflowLiteHandler(
           ...(skill.install === undefined ? {} : { install: skill.install }),
         })
         if (!outcome.ok) return errorValue(outcome)
-        return finish(outcome.result)
+        return await finish(outcome.result)
       }
 
       default: {

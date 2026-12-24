@@ -149,6 +149,30 @@ export async function dispatchRun(
       return ok(outcome.result)
     }
 
+    case 'run/decide': {
+      const input = asRecord(payload)
+      const id = requireString(input, 'id')
+      const raw = asRecord(input.decision)
+      const node = requireString(raw, 'node')
+      const round = raw.round
+      if (typeof round !== 'number' || !Number.isInteger(round) || round < 1) {
+        return fail('invalid_args', 'decision.round 必须是从 1 起的整数（哪一轮的失败）')
+      }
+      const choice = raw.choice
+      if (choice !== 'continue' && choice !== 'retry' && choice !== 'stop') {
+        return fail('invalid_args', 'decision.choice 只能是 continue / retry / stop')
+      }
+      const note = optionalString(raw, 'note')
+      const outcome = await deps.runs.decide(id, optionalString(input, 'session'), {
+        node,
+        round,
+        choice,
+        ...(note === undefined ? {} : { note }),
+      })
+      if (!outcome.ok) return failFrom(outcome.error)
+      return ok(outcome.result)
+    }
+
     case 'run/delete': {
       const input = asRecord(payload)
       const outcome = await deps.runs.remove(requireString(input, 'id'), input.withState === true)

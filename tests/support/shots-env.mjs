@@ -485,7 +485,7 @@ export async function waitForShotsHost(rpc, timeoutMs = 60_000) {
  * **假模型必须在 try 之内关**：它是个监听中的 HTTP server，会让 Node 的事件循环一直活着。
  * 建完它之后的任何一步抛（profile 写不进去、实例起不来）如果不收，调用方就**永久挂住**——
  * 连报错都看不到。
- * @param {{ dataDir: string, workspaceDir: string, home: string, theme?: 'light' | 'dark', port?: number, providers?: string | ((mockUrl: string) => string), agentPresets?: readonly (readonly [string, string, string])[], extraPatch?: string }} options
+ * @param {{ dataDir: string, workspaceDir: string, home: string, theme?: 'light' | 'dark', port?: number, providers?: string | ((mockUrl: string) => string), agentPresets?: readonly (readonly [string, string, string])[], extraPatch?: string, mockOptions?: { reply?: string, respond?: (body: unknown, ctx: { index: number, path: string }) => unknown } }} options
  * @returns {Promise<{ base: string, cookie: string, workspaceId: string, workspaceDir: string, adoptedWorkspace: boolean, sessionId: string, title: string, mock: object, stop: () => Promise<void> }>}
  */
 export async function startShotsEnv(options) {
@@ -494,7 +494,7 @@ export async function startShotsEnv(options) {
   // 那条"封面夹具"会永久留在他侧栏里，工作区库里也多一条。指定一个一次性的家，整跑删掉就干净了。
   // 必须在 `prepareShotsProfile` 之前设：那里读 `dshHome()`。
   process.env.DSH_HOME = options.home
-  const mock = await startMockLlm({ port: 0 })
+  const mock = await startMockLlm({ port: 0, ...(options.mockOptions ?? {}) })
   let instance
   /** 收尾：实例关不掉也要把假模型收掉——它是监听中的 server，留着 Node 就永远不退出。 */
   const shutdown = async () => {

@@ -19,19 +19,37 @@ import { createServer } from 'node:http'
 export const MOCK_REPLY = '（假模型）收到，这一步按计划继续。'
 
 /**
+ * 脚本化回复：`respond(body, { index, path })` 返回 `undefined` 用默认 reply；
+ * 返回 `{ text?: string, toolCalls?: { id?: string, name: string, arguments: string | object }[] }`
+ * 则按脚本回答（toolCalls 走标准 OpenAI `delta.tool_calls` 流式分片，finish_reason=tool_calls）。
+ */
+function toolCallPlan(list) {
+  return (list ?? []).map((call, index) => {
+    const args =
+      typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments ?? {})
+    return {
+      id: typeof call.id === 'string' && call.id !== '' ? call.id : `call_mock_${index + 1}`,
+      name: String(call.name),
+      arguments: args,
+    }
+  })
+}
+
+/**
  * 起一个假供应商。
- * @param {{ port?: number, reply?: string }} [options]
+ * @param {{ port?: number, reply?: string, respond?: (body: unknown, ctx: { index: number, path: string }) => unknown }} [options]
  * @returns {Promise<{ url: string, port: number, requests: unknown[], close: () => Promise<void> }>}
  */
 export async function startMockLlm(options = {}) {
   const reply = options.reply ?? MOCK_REPLY
+  const respond = typeof options.respond === 'function' ? options.respond : undefined
   const requests = []
   const server = createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => {
       body += chunk.toString()
     })
-    req.on('end', () => {
+    req.on('end', async () => {
       const path = req.url ?? '/'
       let parsed
       try {
@@ -40,7 +58,30 @@ export async function startMockLlm(options = {}) {
         parsed = body
       }
       if (path.endsWith('/chat/completions') || path.endsWith('/completions')) {
-        requests.push({ path, body: parsed })
+        const entry = { path, body: parsed }
+        requests.push(entry)
+        let text = reply
+        let toolCalls = []
+        if (respond !== undefined) {
+          let plan
+          try {
+            plan = await respond(parsed, { index: requests.length - 1, path })
+          } catch (error) {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: `mock-llm respond 出错：${error instanceof Error ? error.message : String(error)}`,
+                },
+              }),
+            )
+            return
+          }
+          if (plan !== undefined && plan !== null) {
+            text = typeof plan.text === 'string' ? plan.text : ''
+            toolCalls = toolCallPlan(plan.toolCalls)
+          }
+        }
         const streaming = typeof parsed === 'object' && parsed !== null && parsed.stream === true
         if (streaming) {
           res.writeHead(200, {
@@ -57,10 +98,36 @@ export async function startMockLlm(options = {}) {
               choices: [{ index: 0, delta, finish_reason: finish ?? null }],
             })}\n\n`
           res.write(chunk({ role: 'assistant', content: '' }))
-          // 分几段吐，避免个别客户端把单块当异常
-          for (const piece of reply.match(/.{1,8}/gu) ?? [reply])
-            res.write(chunk({ content: piece }))
-          res.write(chunk({}, 'stop'))
+          if (toolCalls.length > 0) {
+            for (const [index, call] of toolCalls.entries()) {
+              res.write(
+                chunk({
+                  tool_calls: [
+                    {
+                      index,
+                      id: call.id,
+                      type: 'function',
+                      function: { name: call.name, arguments: '' },
+                    },
+                  ],
+                }),
+              )
+              // 参数分几段吐，模拟真实流式增量
+              for (const piece of call.arguments.match(/.{1,24}/gu) ?? [call.arguments]) {
+                res.write(chunk({ tool_calls: [{ index, function: { arguments: piece } }] }))
+              }
+            }
+            if (text !== '') {
+              for (const piece of text.match(/.{1,8}/gu) ?? [text])
+                res.write(chunk({ content: piece }))
+            }
+            res.write(chunk({}, 'tool_calls'))
+          } else {
+            // 分几段吐，避免个别客户端把单块当异常
+            for (const piece of text.match(/.{1,8}/gu) ?? [text])
+              res.write(chunk({ content: piece }))
+            res.write(chunk({}, 'stop'))
+          }
           res.write('data: [DONE]\n\n')
           res.end()
           return
@@ -73,7 +140,23 @@ export async function startMockLlm(options = {}) {
             created: Math.floor(Date.now() / 1000),
             model: 'mock-model',
             choices: [
-              { index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' },
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: toolCalls.length > 0 && text === '' ? null : text,
+                  ...(toolCalls.length > 0
+                    ? {
+                        tool_calls: toolCalls.map((call) => ({
+                          id: call.id,
+                          type: 'function',
+                          function: { name: call.name, arguments: call.arguments },
+                        })),
+                      }
+                    : {}),
+                },
+                finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+              },
             ],
             usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
           }),

@@ -9,7 +9,7 @@ import { STEP_COLORS, STEP_ICONS } from '../../shared/appearance.ts'
 import { FOLDER_ORDER_CHOICES, LOOK_CHOICES, VIEW_SIZE_KEYS } from '../../shared/display.ts'
 import { DEFAULT_OUTPUT_ROOT, WORKSPACE_ROOT } from '../../shared/outputPaths.ts'
 import { INSTANCE_VAR } from '../../shared/pathVars.ts'
-import { NODE_STATUSES, RUN_STATUSES } from '../../shared/runState.ts'
+import { DECISION_CHOICES, NODE_STATUSES, RUN_STATUSES } from '../../shared/runState.ts'
 import { SOURCE_KINDS } from '../../shared/trigger.ts'
 import {
   ACTIONS,
@@ -37,7 +37,7 @@ export const DESCRIPTION = [
   'save_as_template 把一个步骤存成节点模板（画布步骤库的「我的步骤」）/ ',
   'configure 改工作流设置（output_root 产出根目录、mode 执行方式、reuse 复用执行者、set_goal 设定目标、run_state 记录运行状态、preset / model / permission 新建会话用的 Agent 预设、模型、运行权限）/ write_resource 新建或修改资源节点（带 memory 是加一张记忆卡）/ ',
   'host_info 查本机能选的预设、模型、权限（configure 和触发卡片 launch 填的 id）、配好的 MCP 服务、插件设置和 HTTP 触发的端口 / ',
-  'runs 列工作流实例 / resume 拿一个实例的计划接着跑 / state 看或改实例的运行状态（开了 run_state 的图按计划末尾「运行状态」段用它记进度，不要直接编辑状态文件；插件补时间、轮次、流水并校验）/ ',
+  'runs 列工作流实例 / resume 拿一个实例的计划接着跑 / state 看或改实例的运行状态（开了 run_state 的图按计划末尾「运行状态」段用它记进度，不要直接编辑状态文件；插件补时间、轮次、流水并校验）。步骤失败时插件把整体停在 waiting 并回 pendingDecisions：先问用户怎么办，拿到答复后用 decision 提交继续 / 重试 / 停止（同一个决定重复提交不会重复生效）；有 pendingDecisions 时 next 为空，别接着干活。 / ',
   'dispatch 按步骤设的预设、模型建一个子代理来做这一步（只在计划里写了「插件派发」时用；之后用 send_message 按回来的 name 跟它说话）。',
   '用户在画布上点「执行」时会发来一句带实例 id 的话：用 resume 拿那个实例的计划，照着执行。',
   '资源是独立的节点，一个资源里可以放好几项（file 文件、folder 文件夹、url 网址、skill、text 自定义）：',
@@ -334,7 +334,7 @@ export const PARAMETERS = {
     type: 'string',
     enum: [...RUN_STATUSES],
     description:
-      'state：整体状态。waiting = 停下等用户（微停的步骤、等用户回答），这期间这次执行没结束；结束只认 done / failed / cancelled。',
+      'state：整体状态。waiting = 停下等用户（微停的步骤、等用户回答、步骤失败等用户决定），这期间这次执行没结束；结束只认 done / failed / cancelled。有失败步骤没决定时插件会把整体置为 waiting 并回 pendingDecisions。',
   },
   message: {
     type: 'string',
@@ -373,6 +373,23 @@ export const PARAMETERS = {
     },
   },
   log: { type: 'string', description: 'state：往流水追加一条说明。' },
+  decision: {
+    type: 'object',
+    description:
+      'state：用户对失败步骤的决定（只带 decision，单独提交，不要和 status / note / nodes / log 同一次调用）。插件记一条 decision 流水并改状态：continue = 下游继续做、这一步保留 failed；retry = 这一步改回 pending 重做一轮；stop = 整体 cancelled。同一个决定重复提交不会重复生效。',
+    additionalProperties: false,
+    properties: {
+      node: { type: 'string', required: true, description: '失败的步骤 id。' },
+      round: { type: 'number', description: '哪一轮的失败（缺省 = 这一步当前这一轮）。' },
+      choice: {
+        type: 'string',
+        enum: [...DECISION_CHOICES],
+        required: true,
+        description: 'continue 继续 / retry 重试 / stop 停止。',
+      },
+      note: { type: 'string', description: '用户的说明或原话（进流水）；没有就不给。' },
+    },
+  },
   input: {
     type: 'object',
     description:

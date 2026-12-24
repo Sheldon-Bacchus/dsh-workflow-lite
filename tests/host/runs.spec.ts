@@ -244,9 +244,11 @@ describe('保存用户修改（状态、图与通知）', () => {
       undefined,
     )
     expect(pending.ok && pending.result.notified).toBe(false)
-    expect(
-      JSON.parse(await readFile(instancesFile(dataDir), 'utf8')).instances[0].pendingNotice,
-    ).toContain('cancelled')
+    expect(pending.ok && pending.result.noticeTo).toBe('s1')
+    const stored = JSON.parse(await readFile(instancesFile(dataDir), 'utf8')).instances[0]
+    expect(stored.pendingNotices).toHaveLength(1)
+    expect(stored.pendingNotices[0].to).toBe('s1')
+    expect(stored.pendingNotices[0].text).toContain('cancelled')
     expect(record(await run({ action: 'list' }, exec('s1'))).userNotices as string[]).toHaveLength(
       1,
     )
@@ -589,6 +591,366 @@ describe('state 工具、并发锁、归属恢复与接续查询', () => {
     expect(state.log).toHaveLength(4)
   })
 
+  it('失败自动停在 waiting：next 为空、等决定时不能开新步骤或直接改状态；retry 重做且重复提交幂等', async () => {
+    const compiled = await compileWithRuns()
+    const id = String(compiled.instance)
+    const statePath = String(compiled.statePath)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'running',
+        nodes: [
+          { id: 'scan', status: 'done' },
+          { id: 'review', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    const failed = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          nodes: [{ id: 'review', status: 'failed', error: '测试红' }],
+        },
+        exec('s1'),
+      ),
+    )
+    expect(failed.status).toBe('waiting')
+    expect(String(failed.note)).toContain('review')
+    expect(failed.next).toEqual([])
+    expect(failed.pendingDecisions).toEqual([
+      { node: 'review', round: 1, choices: ['retry', 'stop'] },
+    ])
+    expect(record(record(failed.nodes).review)).toMatchObject({
+      status: 'failed',
+      round: 1,
+      error: '测试红',
+    })
+
+    const conflict = async (args: WorkflowLiteArgs) => errorOf(await run(args, exec('s1')))?.code
+    expect(await conflict({ action: 'state', instance: id, status: 'done' })).toBe('conflict')
+    expect(
+      await conflict({ action: 'state', instance: id, nodes: [{ id: 'fix', status: 'running' }] }),
+    ).toBe('conflict')
+    expect(
+      await conflict({
+        action: 'state',
+        instance: id,
+        nodes: [{ id: 'review', status: 'running' }],
+      }),
+    ).toBe('conflict')
+    expect(
+      await conflict({
+        action: 'state',
+        instance: id,
+        status: 'cancelled',
+        decision: { node: 'review', choice: 'stop' },
+      }),
+    ).toBe('invalid_args')
+    expect(
+      await conflict({
+        action: 'state',
+        instance: id,
+        decision: { node: 'review', round: 2, choice: 'retry' },
+      }),
+    ).toBe('conflict')
+    expect(
+      await conflict({
+        action: 'state',
+        instance: id,
+        decision: { node: 'review', choice: 'skip' },
+      }),
+    ).toBe('invalid_args')
+    expect(await conflict({ action: 'state', instance: id, decision: { choice: 'retry' } })).toBe(
+      'invalid_args',
+    )
+
+    const first = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          decision: { node: 'review', choice: 'retry', note: '用户：再试一次' },
+        },
+        exec('s1'),
+      ),
+    )
+    expect(first.status).toBe('running')
+    expect(first.replayed).toBeUndefined()
+    expect(first.note).toBeUndefined()
+    expect(first.next).toEqual([{ node: 'review', round: 2, reason: 'reset' }])
+    expect(record(record(first.nodes).review)).toMatchObject({ status: 'pending', round: 1 })
+    const decisions = (
+      parse(await readFile(statePath, 'utf8')).log as Record<string, unknown>[]
+    ).filter((entry) => entry.event === 'decision')
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]).toMatchObject({
+      node: 'review',
+      round: 1,
+      event: 'decision',
+      choice: 'retry',
+      detail: '用户：再试一次',
+    })
+
+    const logLength = (await readFile(statePath, 'utf8')).length
+    const replay = record(
+      await run(
+        { action: 'state', instance: id, decision: { node: 'review', choice: 'retry' } },
+        exec('s1'),
+      ),
+    )
+    expect(replay.replayed).toBe(true)
+    expect(replay.applied).toEqual([])
+    expect(replay.next).toEqual([{ node: 'review', round: 2, reason: 'reset' }])
+    expect((await readFile(statePath, 'utf8')).length).toBe(logLength)
+
+    expect(
+      await conflict({
+        action: 'state',
+        instance: id,
+        decision: { node: 'review', choice: 'continue' },
+      }),
+    ).toBe('conflict')
+
+    const second = record(
+      await run(
+        { action: 'state', instance: id, nodes: [{ id: 'review', status: 'running' }] },
+        exec('s1'),
+      ),
+    )
+    expect(record(record(second.nodes).review).round).toBe(2)
+  })
+
+  it('等待决定时同批在跑的步骤仍能收尾；retry 后从最早就绪步骤重做', async () => {
+    const compiled = await compileWithRuns()
+    const id = String(compiled.instance)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'running',
+        nodes: [
+          { id: 'scan', status: 'running' },
+          { id: 'review', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    const failed = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          nodes: [{ id: 'review', status: 'failed', error: '红' }],
+        },
+        exec('s1'),
+      ),
+    )
+    expect(record(failed.progress).running).toEqual(['scan'])
+    expect(failed.status).toBe('waiting')
+
+    const drained = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          nodes: [{ id: 'scan', status: 'done', summary: '找到 3 处' }],
+        },
+        exec('s1'),
+      ),
+    )
+    expect(drained.status).toBe('waiting')
+    expect(record(record(drained.nodes).scan)).toMatchObject({
+      status: 'done',
+      summary: '找到 3 处',
+    })
+    expect(drained.next).toEqual([])
+    expect(drained.pendingDecisions).toEqual([
+      { node: 'review', round: 1, choices: ['retry', 'stop'] },
+    ])
+
+    const retried = record(
+      await run(
+        { action: 'state', instance: id, decision: { node: 'review', choice: 'retry' } },
+        exec('s1'),
+      ),
+    )
+    expect(retried.status).toBe('running')
+    expect(retried.next).toEqual([{ node: 'review', round: 2, reason: 'reset' }])
+  })
+
+  it('continue：保留失败记录、只走无条件出边并继续循环；resume 仍按决定续跑', async () => {
+    const compiled = await compileWithRuns()
+    const id = String(compiled.instance)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'running',
+        nodes: [
+          { id: 'scan', status: 'done' },
+          { id: 'review', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [
+          { id: 'review', status: 'done', verdict: 'fail' },
+          { id: 'fix', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    const failed = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          nodes: [{ id: 'fix', status: 'failed', error: '改不动' }],
+        },
+        exec('s1'),
+      ),
+    )
+    expect(failed.status).toBe('waiting')
+    expect(failed.pendingDecisions).toEqual([
+      { node: 'fix', round: 1, choices: ['continue', 'retry', 'stop'] },
+    ])
+
+    const decided = record(
+      await run(
+        { action: 'state', instance: id, decision: { node: 'fix', choice: 'continue' } },
+        exec('s1'),
+      ),
+    )
+    expect(decided.status).toBe('running')
+    expect(decided.pendingDecisions).toBeUndefined()
+    expect(record(record(decided.nodes).fix)).toMatchObject({
+      status: 'failed',
+      round: 1,
+      error: '改不动',
+    })
+    expect(decided.next).toEqual([
+      { node: 'review', round: 2, reason: 'flow', from: 'fix', loop: true },
+    ])
+
+    const resumed = record(await run({ action: 'resume', instance: id }, exec('s1')))
+    expect(record(resumed.progress).next).toEqual(decided.next)
+  })
+
+  it('stop 取消整体并不再排下一步；并发提交同一决定只记一条且不重复推进', async () => {
+    const compiled = await compileWithRuns()
+    const id = String(compiled.instance)
+    const statePath = String(compiled.statePath)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'running',
+        nodes: [
+          { id: 'scan', status: 'done' },
+          { id: 'review', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    await run(
+      { action: 'state', instance: id, nodes: [{ id: 'review', status: 'failed', error: '红' }] },
+      exec('s1'),
+    )
+
+    const results = (
+      await Promise.all([
+        run(
+          { action: 'state', instance: id, decision: { node: 'review', choice: 'retry' } },
+          exec('s1'),
+        ),
+        run(
+          { action: 'state', instance: id, decision: { node: 'review', choice: 'retry' } },
+          exec('s1'),
+        ),
+      ])
+    ).map(record)
+    expect(results.filter((item) => item.replayed === true)).toHaveLength(1)
+    expect(results.every((item) => item.status === 'running')).toBe(true)
+    expect(results.every((item) => item.next !== undefined)).toBe(true)
+    const state = parse(await readFile(statePath, 'utf8'))
+    expect(
+      (state.log as Record<string, unknown>[]).filter((entry) => entry.event === 'decision'),
+    ).toHaveLength(1)
+    expect(state.nodes.review).toMatchObject({ status: 'pending', round: 1 })
+
+    await run(
+      { action: 'state', instance: id, nodes: [{ id: 'review', status: 'running' }] },
+      exec('s1'),
+    )
+    const failedAgain = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          nodes: [{ id: 'review', status: 'failed', error: '又红' }],
+        },
+        exec('s1'),
+      ),
+    )
+    expect(failedAgain.pendingDecisions).toEqual([
+      { node: 'review', round: 2, choices: ['retry', 'stop'] },
+    ])
+
+    const stopped = record(
+      await run(
+        {
+          action: 'state',
+          instance: id,
+          decision: { node: 'review', choice: 'stop', note: '用户：先停下' },
+        },
+        exec('s1'),
+      ),
+    )
+    expect(stopped.status).toBe('cancelled')
+    expect(stopped.next).toEqual([])
+    expect(stopped.pendingDecisions).toBeUndefined()
+    expect(record(record(stopped.nodes).review)).toMatchObject({
+      status: 'failed',
+      round: 2,
+      error: '又红',
+    })
+    const cancelledLog = parse(await readFile(statePath, 'utf8')).log as Record<string, unknown>[]
+    expect(cancelledLog.at(-2)).toMatchObject({
+      event: 'decision',
+      node: 'review',
+      round: 2,
+      choice: 'stop',
+      detail: '用户：先停下',
+    })
+    expect(cancelledLog.at(-1)).toMatchObject({
+      event: 'note',
+      detail: '整体取消（用户选择停止）',
+    })
+
+    const replay = record(
+      await run(
+        { action: 'state', instance: id, decision: { node: 'review', choice: 'stop' } },
+        exec('s1'),
+      ),
+    )
+    expect(replay.replayed).toBe(true)
+    expect(
+      errorOf(
+        await run(
+          { action: 'state', instance: id, decision: { node: 'review', choice: 'retry' } },
+          exec('s1'),
+        ),
+      )?.code,
+    ).toBe('conflict')
+  })
+
   it('归属转移与指定 next', async () => {
     const compiled = await compileWithRuns('s1')
     const id = String(compiled.instance)
@@ -669,5 +1031,244 @@ describe('state 工具、并发锁、归属恢复与接续查询', () => {
       dispatchFiles: 0,
       dispatchBytes: 0,
     })
+  })
+})
+
+describe('未送达通知跟着实例归属会话走', () => {
+  const readIndex = async (): Promise<Record<string, unknown>> =>
+    JSON.parse(await readFile(instancesFile(dataDir), 'utf8')) as Record<string, unknown>
+  const recordsOf = (index: Record<string, unknown>): Record<string, unknown>[] =>
+    index.instances as Record<string, unknown>[]
+  const rewriteIndex = async (change: (record: Record<string, unknown>) => void): Promise<void> => {
+    const index = await readIndex()
+    change(recordsOf(index)[0] as Record<string, unknown>)
+    await writeFile(instancesFile(dataDir), `${JSON.stringify(index, null, 2)}\n`)
+  }
+
+  it('调用者不是归属会话时，暂存给归属会话，别的会话取不走', async () => {
+    deliver = false
+    const compiled = await compileWithRuns('owner-a')
+    const id = String(compiled.instance)
+    const saved = await runs.save(
+      id,
+      'caller-b',
+      [{ path: ['note'], from: null, to: '给归属' }],
+      undefined,
+    )
+    expect(saved.ok && saved.result.notified).toBe(false)
+    expect(saved.ok && saved.result.noticeTo).toBe('owner-a')
+    expect(await runs.takeNotices('caller-b')).toEqual([])
+    expect(await runs.hasPendingNotices('owner-a')).toBe(true)
+    expect(await runs.hasPendingNotices('caller-b')).toBe(false)
+    expect(recordsOf(await readIndex())[0]?.pendingNotices).toEqual([
+      { to: 'owner-a', text: expect.stringContaining('给归属') },
+    ])
+    const texts = await runs.takeNotices('owner-a')
+    expect(texts).toHaveLength(1)
+    expect(texts[0]).toContain('给归属')
+    expect(await runs.hasPendingNotices('owner-a')).toBe(false)
+  })
+
+  it('归属会话优先于本次调用者：调用者只决定谁在操作，不决定通知发给谁', async () => {
+    deliver = false
+    const compiled = await compileWithRuns('owner-a')
+    const id = String(compiled.instance)
+    const saved = await runs.save(
+      id,
+      'caller-b',
+      [{ path: ['note'], from: null, to: '改写' }],
+      undefined,
+    )
+    expect(saved.ok && saved.result.noticeTo).toBe('owner-a')
+    expect(await runs.takeNotices('caller-b')).toEqual([])
+    expect(await runs.takeNotices('owner-a')).toHaveLength(1)
+  })
+
+  it('既没有归属会话也没有调用者会话：只落盘，不暂存也不声称可通知谁', async () => {
+    deliver = false
+    const compiled = await compileWithRuns('owner-a')
+    const id = String(compiled.instance)
+    await rewriteIndex((record) => {
+      delete record.session
+    })
+    const saved = await runs.save(
+      id,
+      undefined,
+      [{ path: ['note'], from: null, to: '只落盘' }],
+      undefined,
+    )
+    expect(saved.ok).toBe(true)
+    if (saved.ok) {
+      expect(saved.result.notified).toBe(false)
+      expect(saved.result.noticeTo).toBeUndefined()
+    }
+    expect(recordsOf(await readIndex())[0]?.pendingNotices).toBeUndefined()
+    expect(await runs.takeNotices('s1')).toEqual([])
+    expect(await runs.hasPendingNotices(undefined)).toBe(false)
+  })
+
+  it('取通知时空间不够就一条也不取，下次空间够再给', async () => {
+    deliver = false
+    const compiled = await compileWithRuns('owner-a')
+    const id = String(compiled.instance)
+    await runs.save(id, 'owner-a', [{ path: ['note'], from: null, to: '暂存通知' }], undefined)
+    expect(await runs.takeNotices('owner-a', () => false)).toEqual([])
+    expect(await runs.hasPendingNotices('owner-a')).toBe(true)
+    const texts = await runs.takeNotices(
+      'owner-a',
+      (items) => items.length === 1 && items[0]?.includes('暂存通知') === true,
+    )
+    expect(texts).toHaveLength(1)
+    expect(await runs.hasPendingNotices('owner-a')).toBe(false)
+  })
+
+  it('旧记录里的字符串 pendingNotice：有归属会话时迁移后可取，无归属会话时丢弃', async () => {
+    await compileWithRuns('owner-a')
+    await rewriteIndex((record) => {
+      delete record.pendingNotices
+      record.pendingNotice = '旧版暂存'
+    })
+    expect(await runs.hasPendingNotices('owner-a')).toBe(true)
+    expect(await runs.takeNotices('owner-a')).toEqual(['旧版暂存'])
+    await rewriteIndex((record) => {
+      delete record.session
+      delete record.pendingNotices
+      record.pendingNotice = '没有归属的旧暂存'
+    })
+    expect(await runs.hasPendingNotices('owner-a')).toBe(false)
+    expect(await runs.takeNotices('owner-a')).toEqual([])
+  })
+})
+
+describe('整体 cancelled 之后：在途步骤只许收尾，不许复活或新开始', () => {
+  const errCode = (value: unknown): string | undefined => {
+    const error = record(value).error
+    return typeof record(error).code === 'string' ? (record(error).code as string) : undefined
+  }
+  const statusOf = async (id: string): Promise<Record<string, unknown>> =>
+    record(parse(await readFile(String(await statePathOf(id)), 'utf8')))
+  const nodeOf = (state: Record<string, unknown>, node: string): Record<string, unknown> =>
+    record(record(state.nodes)[node])
+
+  it('running 步骤晚到 failed / done、waiting 步骤收尾都放行，且整体不复活成 waiting', async () => {
+    const compiled = await compileWithRuns('s1')
+    const id = String(compiled.instance)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'waiting',
+        nodes: [
+          { id: 'scan', status: 'done' },
+          { id: 'review', status: 'waiting' },
+          { id: 'fix', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    // 用保存把整体标记为 cancelled（等待中的步骤原样留着）
+    const saved = await runs.save(
+      id,
+      's1',
+      [{ path: ['status'], from: 'waiting', to: 'cancelled' }],
+      undefined,
+      undefined,
+      { notify: false },
+    )
+    expect(saved.ok).toBe(true)
+    expect((await statusOf(id)).status).toBe('cancelled')
+
+    const lateFail = await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [{ id: 'fix', status: 'failed', error: '取消后才报错' }],
+      },
+      exec('s1'),
+    )
+    expect(errCode(lateFail)).toBeUndefined()
+    expect((await statusOf(id)).status).toBe('cancelled')
+    expect(nodeOf(await statusOf(id), 'fix')).toMatchObject({
+      status: 'failed',
+      error: '取消后才报错',
+    })
+
+    const lateDone = await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [
+          {
+            id: 'review',
+            status: 'done',
+            verdict: 'pass',
+          },
+        ],
+      },
+      exec('s1'),
+    )
+    expect(errCode(lateDone)).toBeUndefined()
+    expect(nodeOf(await statusOf(id), 'review').status).toBe('done')
+    expect((await statusOf(id)).status).toBe('cancelled')
+  })
+
+  it('cancelled 后仍拒绝：新开始 pending→running、复活终态→pending/running、改整体状态', async () => {
+    const compiled = await compileWithRuns('s1')
+    const id = String(compiled.instance)
+    await run(
+      {
+        action: 'state',
+        instance: id,
+        status: 'waiting',
+        nodes: [
+          { id: 'scan', status: 'done' },
+          { id: 'review', status: 'waiting' },
+          { id: 'fix', status: 'running' },
+        ],
+      },
+      exec('s1'),
+    )
+    const saved = await runs.save(
+      id,
+      's1',
+      [{ path: ['status'], from: 'waiting', to: 'cancelled' }],
+      undefined,
+      undefined,
+      { notify: false },
+    )
+    expect(saved.ok).toBe(true)
+    const before = await readFile(String(await statePathOf(id)), 'utf8')
+
+    const newStart = await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [{ id: 'report', status: 'running' }],
+      },
+      exec('s1'),
+    )
+    expect(errCode(newStart)).toBe('conflict')
+    const reviveDone = await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [{ id: 'scan', status: 'pending' }],
+      },
+      exec('s1'),
+    )
+    expect(errCode(reviveDone)).toBe('conflict')
+    const reviveWaiting = await run(
+      {
+        action: 'state',
+        instance: id,
+        nodes: [{ id: 'review', status: 'running' }],
+      },
+      exec('s1'),
+    )
+    expect(errCode(reviveWaiting)).toBe('conflict')
+    const top = await run({ action: 'state', instance: id, status: 'running' }, exec('s1'))
+    expect(errCode(top)).toBe('conflict')
+    expect(await readFile(String(await statePathOf(id)), 'utf8')).toBe(before)
+    expect((await statusOf(id)).status).toBe('cancelled')
   })
 })

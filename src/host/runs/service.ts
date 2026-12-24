@@ -32,8 +32,13 @@ import type { Outcome } from '../store/repoResult.ts'
 import type { RunFileTarget } from './files.ts'
 import type { RunHistory } from './history.ts'
 import { RunCore, type RunServiceDeps, type SessionRef } from './runCore.ts'
-import { type GraphEdit, RunEdits, type SaveResult } from './runEdits.ts'
-import { RunProgress, type StatePatch, type StateReport } from './runProgress.ts'
+import { type DecideResult, type GraphEdit, RunEdits, type SaveResult } from './runEdits.ts'
+import {
+  type DecisionPatch,
+  RunProgress,
+  type StatePatch,
+  type StateReport,
+} from './runProgress.ts'
 import { RunReader, type Unchanged } from './runReader.ts'
 import { type InstancePlan, RunSetup } from './runSetup.ts'
 import type { InstanceStore } from './store.ts'
@@ -219,8 +224,25 @@ export class RunService {
     return this.edits.save(id, session, edits, note, graph, options)
   }
 
-  /** 取走这个会话名下所有没送到的通知（模型调用工具时附在返回值里）。 */
-  takeNotices(session: string | undefined): Promise<string[]> {
-    return this.edits.takeNotices(session)
+  /** 用户在画布上对失败步骤的决定：继续 / 重试 / 停止（见 {@link RunEdits.decide}）。 */
+  decide(
+    id: string,
+    session: string | undefined,
+    decision: DecisionPatch,
+  ): Promise<Outcome<DecideResult>> {
+    return this.edits.decide(id, session, decision)
+  }
+
+  /** 这个会话名下有没有没送到的通知（不取走）。 */
+  hasPendingNotices(session: string | undefined): Promise<boolean> {
+    return this.edits.hasPendingNotices(session)
+  }
+
+  /** 取走给这个会话的所有待发通知（模型调用工具时附在返回值里）；`fit` 不通过就一条都不取。 */
+  takeNotices(
+    session: string | undefined,
+    fit?: (notices: readonly string[]) => boolean,
+  ): Promise<string[]> {
+    return this.edits.takeNotices(session, fit)
   }
 }

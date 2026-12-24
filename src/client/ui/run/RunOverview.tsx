@@ -8,8 +8,12 @@
 import { isStep } from '../../../shared/model.ts'
 import type { RunCursor } from '../../../shared/runCursor.ts'
 import {
+  DECISION_CHOICES,
+  type DecisionChoice,
+  graphFacts,
   type InstanceSummary,
   type OriginDetail,
+  pendingFailureDecisions,
   progressOf,
   RUN_STATUSES,
   type RunState,
@@ -31,6 +35,12 @@ import { OriginRows } from './RunOrigin.tsx'
 import { RunPosition } from './RunPosition.tsx'
 import shared from './run.module.css'
 import own from './runOverview.module.css'
+
+const DECISION_TEXT: Record<DecisionChoice, LocaleKey> = {
+  continue: 'run.decision.continue',
+  retry: 'run.decision.retry',
+  stop: 'run.decision.stop',
+}
 
 /** 不记运行状态的实例：右栏只讲清楚为什么看不到进度，再列几样基本信息。 */
 export function Untracked(props: {
@@ -74,6 +84,8 @@ export function Overview(props: {
   const { t, current, state, summary } = props
   const progress = progressOf(state)
   const log = [...state.log].reverse()
+  // 按文件里的状态算：按钮直接改文件（不走草稿），草稿改了什么不影响这里的清单。
+  const pending = pendingFailureDecisions(current.lastGood ?? state, graphFacts(props.snapshot))
   return (
     <>
       <section className={shared.section}>
@@ -108,6 +120,57 @@ export function Overview(props: {
           onPick={(status) => current.setField(['status'], status)}
         />
       </section>
+
+      {pending.length > 0 && (
+        <section className={shared.section} data-testid="wl-run-decisions">
+          <p className={shared.sectionTitle}>
+            <span>{t('run.decision.title')}</span>
+          </p>
+          {pending.map((item) => {
+            const node = state.nodes[item.node]
+            return (
+              <div
+                key={`${item.node}-${item.round}`}
+                className={own.decision}
+                data-testid="wl-run-decision"
+                data-node={item.node}
+                data-round={item.round}
+              >
+                <p className={own.decisionWhat}>
+                  {t('run.decision.what')
+                    .replace('{step}', () => props.labelOf(item.node))
+                    .replace('{round}', () => String(item.round))}
+                </p>
+                {node?.error !== undefined && node.error !== '' && (
+                  <p className={own.decisionError}>{node.error}</p>
+                )}
+                <div className={own.decisionActions}>
+                  {DECISION_CHOICES.filter((choice) => item.choices.includes(choice)).map(
+                    (choice) => (
+                      <button
+                        key={choice}
+                        type="button"
+                        className={cx(
+                          ui.btn,
+                          ui.small,
+                          choice === 'continue' ? undefined : ui.soft,
+                        )}
+                        data-testid="wl-run-decide"
+                        data-choice={choice}
+                        disabled={current.deciding}
+                        onClick={() => void current.decide(item.node, item.round, choice)}
+                      >
+                        {t(DECISION_TEXT[choice])}
+                      </button>
+                    ),
+                  )}
+                </div>
+              </div>
+            )
+          })}
+          <p className={css.help}>{t('run.decision.hint')}</p>
+        </section>
+      )}
 
       {props.cursor !== null && (
         <RunPosition

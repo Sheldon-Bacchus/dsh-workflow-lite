@@ -7,7 +7,7 @@
  * @module @xiaoso/dsh-workflow-lite/client/ui/run/RunEvent
  */
 
-import type { NodeStatus, RunLogEntry } from '../../../shared/runState.ts'
+import type { DecisionChoice, NodeStatus, RunLogEntry } from '../../../shared/runState.ts'
 import type { LocaleKey, T } from '../../i18n.ts'
 import { clockTime } from '../../model/time.ts'
 import css from './runEvent.module.css'
@@ -22,7 +22,14 @@ const EVENT_TEXT: Record<RunLogEntry['event'], LocaleKey> = {
   transfer: 'run.event.transfer',
   edit: 'run.event.edit',
   next: 'run.event.next',
+  decision: 'run.event.decision',
   note: 'run.event.note',
+}
+
+const CHOICE_TEXT: Record<DecisionChoice, LocaleKey> = {
+  continue: 'run.choice.continue',
+  retry: 'run.choice.retry',
+  stop: 'run.choice.stop',
 }
 
 /** 圆点的颜色档（`data-run-status`）：开始、接着跑是执行中的蓝，别的照结果，改动、备注是灰的。 */
@@ -36,6 +43,7 @@ const EVENT_TONE: Record<RunLogEntry['event'], NodeStatus> = {
   transfer: 'pending',
   edit: 'pending',
   next: 'pending',
+  decision: 'pending',
   note: 'pending',
 }
 
@@ -97,6 +105,7 @@ export function RunEvent(props: {
       {entry.by === 'user' && <span className={css.user}>{t('run.byUser')} </span>}
       {entry.node !== undefined && <b>{props.labelOf(entry.node)} </b>}
       {t(EVENT_TEXT[entry.event])}
+      {entry.choice !== undefined && ` · ${t(CHOICE_TEXT[entry.choice])}`}
       {entry.round !== undefined &&
         entry.round > 1 &&
         ` · ${t('run.round').replace('{n}', String(entry.round))}`}

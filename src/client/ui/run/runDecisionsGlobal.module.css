@@ -1,0 +1,104 @@
+/*
+ * 全局待决定浮层：挂在应用外壳的 overlay 槽位（定位层已铺满窗口），自己固定到右上角。
+ * 这里可能落在工作流视图的 `.root` 之外，拿不到 `--wl-*` 时用 light-dark 的兜底颜色。
+ */
+.panel {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 56px);
+  right: 16px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 88px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  color-scheme: light dark;
+  color: var(--wl-text, light-dark(#1c1c1c, #ececec));
+  font-size: var(--wl-fs-body, 13px);
+  line-height: 1.45;
+  pointer-events: auto;
+}
+
+.flash {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--wl-line, light-dark(#cfe3cf, #2f4a33));
+  background: var(--wl-fill, light-dark(#f2f8f2, #1d2a20));
+  color: var(--wl-text, light-dark(#1c1c1c, #ececec));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  overflow-wrap: anywhere;
+}
+
+.flash[data-tone="error"] {
+  border-color: light-dark(#e3b4b0, #6a3430);
+  background: light-dark(#fdf3f2, #2c1c1a);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--wl-line-strong, light-dark(#d0d0d0, #444444));
+  background: var(--wl-fill, light-dark(#ffffff, #202020));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.instance {
+  margin: 0;
+  color: var(--wl-text-3, light-dark(#6b6b6b, #9a9a9a));
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.what {
+  margin: 0;
+  font-weight: 600;
+  color: var(--wl-text, light-dark(#1c1c1c, #ececec));
+  overflow-wrap: anywhere;
+}
+
+.error {
+  margin: 0;
+  color: var(--wl-text-2, light-dark(#4a4a4a, #c0c0c0));
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.btn {
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--wl-line, light-dark(#cfcfcf, #4a4a4a));
+  background: var(--wl-fill, light-dark(#ffffff, #202020));
+  color: inherit;
+  cursor: pointer;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.primary {
+  background: var(--wl-accent, light-dark(#2f6fed, #7aa2ff));
+  border-color: transparent;
+  color: light-dark(#ffffff, #10131a);
+  font-weight: 600;
+}
+
+.soft {
+  background: var(--wl-fill-strong, light-dark(#f1f1f1, #2b2b2b));
+}

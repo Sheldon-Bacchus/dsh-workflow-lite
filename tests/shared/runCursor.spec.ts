@@ -183,6 +183,35 @@ describe('runCursor', () => {
     expect(nexts(state)).toEqual([])
   })
 
+  it('失败等用户决定：pendingDecisions 列出、不排 next；continue 后只走无条件出边并继续循环', () => {
+    const state = play(LOOP, [
+      [['scan', 'done']],
+      [['review', 'done', 'fail']],
+      [['fix', 'running']],
+      [['fix', 'failed']],
+    ])
+    state.status = 'waiting'
+    const blocked = runCursor(LOOP, state)
+    expect(blocked.pendingDecisions).toEqual([
+      { node: 'fix', round: 1, choices: ['continue', 'retry', 'stop'] },
+    ])
+    expect(blocked.next).toEqual([])
+
+    state.log.push({
+      at: '2026-10-02T14:10:00+08:00',
+      node: 'fix',
+      event: 'decision',
+      round: 1,
+      choice: 'continue',
+    })
+    const continued = runCursor(LOOP, state)
+    expect(continued.pendingDecisions).toEqual([])
+    expect(continued.last.map((step) => [step.node, step.round, step.status])).toEqual([
+      ['fix', 1, 'failed'],
+    ])
+    expect(nexts(state)).toEqual([['review', 2, 'flow', 'fix']])
+  })
+
   it('重置回 pending：从最早就绪的节点重做', () => {
     const state = play(LOOP, [
       [['scan', 'done']],

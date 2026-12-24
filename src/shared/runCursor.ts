@@ -21,7 +21,14 @@
 import { analyzeGraph, edgeWhen, type GraphAnalysis } from './graph.ts'
 import { isStep } from './model.ts'
 import { flowEdges } from './resources.ts'
-import type { NodeRunState, NodeStatus, RunState } from './runState.ts'
+import {
+  continuedFailure,
+  type FailureDecision,
+  type NodeRunState,
+  type NodeStatus,
+  pendingFailureDecisions,
+  type RunState,
+} from './runState.ts'
 import type { WorkflowDocument, WorkflowEdge } from './types.ts'
 
 /** 最后执行的一步。 */
@@ -56,6 +63,8 @@ export interface RunCursor {
   running: string[]
   waiting: string[]
   next: NextStep[]
+  /** 失败步骤等用户决定：有它时 `next` 为空，先问用户、再用 decision 提交选择。 */
+  pendingDecisions: FailureDecision[]
 }
 
 const FINISHED: readonly NodeStatus[] = ['done', 'failed']
@@ -122,6 +131,13 @@ export function runCursor(
   }
   const busy = (id: string): boolean => statusOf(id) === 'running' || statusOf(id) === 'waiting'
   const roundAfter = (id: string): number => (nodeOf(id)?.round ?? 0) + 1
+  const open: string[] = []
+  for (const [source, edges] of outgoing) {
+    if (edges.some((edge) => edgeWhen(edge) === undefined)) open.push(source)
+  }
+  const pendingDecisions = pendingFailureDecisions(state, { open })
+  /** 等用户决定失败怎么办、或整体已取消：不再排「接下来」。 */
+  const blocked = state.status === 'cancelled' || pendingDecisions.length > 0
 
   const next: NextStep[] = []
   const add = (step: NextStep): void => {
@@ -133,17 +149,20 @@ export function runCursor(
   for (const id of steps) {
     const node = nodeOf(id)
     if (node === undefined || !FINISHED.includes(node.status)) continue
-    if (node.status === 'failed') {
+    const continued = node.status === 'failed' && continuedFailure(state, id)
+    if (node.status === 'failed' && !continued) {
       frontier.push(id)
       continue
     }
     if (touched(id) >= 0 && touched(id) < cutoff) continue
     const open = (outgoing.get(id) ?? []).filter((edge) => {
       const when = edgeWhen(edge)
-      return (when === undefined || when === node.verdict) && !movedAfter(edge.target, id)
+      // 失败后选「继续」的步骤没有这一轮的判定，只走无条件出边。
+      const matches = when === undefined || (node.status === 'done' && when === node.verdict)
+      return matches && !movedAfter(edge.target, id)
     })
     if (open.length > 0) frontier.push(id)
-    if (pinned.length > 0) continue
+    if (pinned.length > 0 || blocked) continue
     for (const edge of open) {
       const target = edge.target
       const loop = analysis.backEdges.has(edge.id)
@@ -162,23 +181,25 @@ export function runCursor(
     }
   }
 
-  for (const id of pinned) {
-    if (!busy(id)) add({ node: id, round: roundAfter(id), reason: 'pinned' })
-  }
-
-  for (const id of pinned.length > 0 ? [] : steps) {
-    const node = nodeOf(id)
-    if ((node?.status ?? 'pending') !== 'pending') continue
-    const history = touched(id) >= 0 || (node?.round ?? 0) >= 1
-    if (!history) {
-      if ((forwardIn.get(id) ?? []).length === 0) add({ node: id, round: 1, reason: 'start' })
-      continue
+  if (!blocked) {
+    for (const id of pinned) {
+      if (!busy(id)) add({ node: id, round: roundAfter(id), reason: 'pinned' })
     }
-    const ready = (forwardIn.get(id) ?? []).every((before) => {
-      const status = statusOf(before)
-      return status === 'done' || status === 'skipped'
-    })
-    if (ready) add({ node: id, round: roundAfter(id), reason: 'reset' })
+
+    for (const id of pinned.length > 0 ? [] : steps) {
+      const node = nodeOf(id)
+      if ((node?.status ?? 'pending') !== 'pending') continue
+      const history = touched(id) >= 0 || (node?.round ?? 0) >= 1
+      if (!history) {
+        if ((forwardIn.get(id) ?? []).length === 0) add({ node: id, round: 1, reason: 'start' })
+        continue
+      }
+      const ready = (forwardIn.get(id) ?? []).every((before) => {
+        const status = statusOf(before)
+        return status === 'done' || status === 'skipped'
+      })
+      if (ready) add({ node: id, round: roundAfter(id), reason: 'reset' })
+    }
   }
 
   const order = (a: string, b: string): number => touched(a) - touched(b)
@@ -218,5 +239,6 @@ export function runCursor(
     running: steps.filter((id) => statusOf(id) === 'running'),
     waiting: steps.filter((id) => statusOf(id) === 'waiting'),
     next,
+    pendingDecisions,
   }
 }

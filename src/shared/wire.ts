@@ -136,6 +136,8 @@ import type {
 } from './wire/remote.ts'
 import type {
   RunBindRequest,
+  RunDecideRequest,
+  RunDecideResponse,
   RunDeleteRequest,
   RunDirRequest,
   RunDirResponse,
@@ -244,6 +246,7 @@ export const WORKFLOW_LITE_ENDPOINTS = [
   'run/load',
   'run/bind',
   'run/save',
+  'run/decide',
   'run/delete',
   'run/storage',
   'run/start',
@@ -392,6 +395,7 @@ export interface WorkflowLiteRpcMap {
   'run/load': { args: RunLoadRequest; result: RunLoadResponse }
   'run/bind': { args: RunBindRequest; result: { transferred: boolean } }
   'run/save': { args: RunSaveRequest; result: RunSaveResponse }
+  'run/decide': { args: RunDecideRequest; result: RunDecideResponse }
   'run/delete': { args: RunDeleteRequest; result: { removed: true } }
   'run/storage': { args: RunStorageRequest; result: StorageStats }
   'run/start': { args: RunStartRequest; result: RunStartResponse }

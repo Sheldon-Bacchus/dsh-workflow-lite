@@ -9,6 +9,7 @@
 
 import { type RunCursor, runCursor } from '../../shared/runCursor.ts'
 import {
+  DECISION_LABELS,
   type EditValue,
   type InstanceRecord,
   progressOf,
@@ -85,6 +86,9 @@ export function describeEdits(edits: readonly StateEdit[]): string[] {
 export function cursorHint(cursor: RunCursor, status: RunStatus): string {
   const label = (id: string, round: number | undefined): string =>
     round !== undefined && round > 1 ? `${id}（第 ${round} 轮）` : id
+  if (status === 'cancelled') {
+    return '整体已取消：用户已取消这次运行，不要重启或继续任何步骤；核对已完成产出后汇报。'
+  }
   const parts: string[] = []
   if (cursor.running.length > 0) {
     parts.push(`被打断：${cursor.running.join('、')}，重做这一轮`)
@@ -114,14 +118,25 @@ export function cursorHint(cursor: RunCursor, status: RunStatus): string {
       return `${step.node}（第 ${step.round} 轮，${why}）`
     })
     parts.push(`接下来：${items.join('、')}`)
-  } else if (cursor.running.length === 0 && cursor.waiting.length === 0) {
+  } else if (
+    cursor.running.length === 0 &&
+    cursor.waiting.length === 0 &&
+    cursor.pendingDecisions.length === 0
+  ) {
     parts.push(
       cursor.last.some((step) => step.status === 'failed')
-        ? '没有能接着做的步骤：失败的步骤要重做（改回 running）或整体叫停'
+        ? '没有能接着做的步骤：失败的步骤要重做（改回 running）或在决定里重试 / 停止'
         : status === 'done'
           ? '已经全部走完'
           : '没有要接着做的步骤：核对产出后把整体改成 done 并汇报',
     )
+  }
+  if (cursor.pendingDecisions.length > 0) {
+    const items = cursor.pendingDecisions.map((item) => {
+      const choices = item.choices.map((choice) => DECISION_LABELS[choice]).join(' / ')
+      return `${item.node}（第 ${item.round} 轮；可选：${choices}）`
+    })
+    parts.push(`等用户决定失败怎么办：${items.join('、')}`)
   }
   if (cursor.waiting.length > 0) parts.push(`在等用户：${cursor.waiting.join('、')}`)
   return `${parts.join('；')}。`
@@ -159,14 +174,17 @@ export function progressReport(
   const p = progressOf(read.state)
   const cursor = runCursor(document, read.state)
   const nodes = read.state.nodes
-  const next = [
-    ...cursor.running.map((node) => ({
-      node,
-      round: nodes[node]?.round ?? 1,
-      reason: 'interrupted',
-    })),
-    ...cursor.next,
-  ]
+  const blocked = cursor.pendingDecisions.length > 0 || read.state.status === 'cancelled'
+  const next = blocked
+    ? []
+    : [
+        ...cursor.running.map((node) => ({
+          node,
+          round: nodes[node]?.round ?? 1,
+          reason: 'interrupted',
+        })),
+        ...cursor.next,
+      ]
   return {
     status: read.state.status,
     done: p.done,
@@ -176,6 +194,7 @@ export function progressReport(
     ...(p.failed.length > 0 ? { failed: p.failed } : {}),
     last: cursor.last,
     next,
+    ...(cursor.pendingDecisions.length > 0 ? { pendingDecisions: cursor.pendingDecisions } : {}),
     hint: cursorHint(cursor, read.state.status),
   }
 }

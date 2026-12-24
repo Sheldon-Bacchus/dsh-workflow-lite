@@ -176,7 +176,9 @@ export function HubRuns(props: {
           ? t('run.savedSilent')
           : result.notified
             ? t('run.savedNotified')
-            : t('run.savedPending'),
+            : result.noticeTo === undefined
+              ? t('run.savedNoSession')
+              : t('run.savedPending'),
       )
     } catch (caught) {
       props.onNotice(

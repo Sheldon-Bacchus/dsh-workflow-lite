@@ -4,9 +4,11 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  continuedFailure,
   graphFacts,
   initialRunState,
   isoNow,
+  openFailureDecisions,
   progressOf,
   type RunState,
   takenEdges,
@@ -175,6 +177,49 @@ describe('validateRunState', () => {
     const noGraphBad = initial() as unknown as { nodes: Record<string, unknown> }
     noGraphBad.nodes.review = { status: 'done', round: 1, finishedAt: T, verdict: ['x'] }
     expect(validateRunState(noGraphBad).issues.map((i) => i.path)).toEqual(['nodes.review.verdict'])
+  })
+
+  it('失败决定：流水校验、等决定的派生与 continue 识别', () => {
+    const failed = initial()
+    failed.nodes.review = { status: 'failed', round: 1, startedAt: T, finishedAt: T, error: '红' }
+    failed.log = [{ at: T, node: 'review', event: 'failed', round: 1, detail: '红' }]
+    expect(paths(failed)).toEqual([])
+    // 没有图事实（快照缺失）时 fail closed：确认不了有出边，就不提供「继续」。
+    expect(openFailureDecisions(failed)).toEqual([
+      { node: 'review', round: 1, choices: ['retry', 'stop'] },
+    ])
+    // review 只有条件出边和到文件节点的边，没有到步骤的无条件出边：同样不给「继续」。
+    expect(openFailureDecisions(failed, FACTS)).toEqual([
+      { node: 'review', round: 1, choices: ['retry', 'stop'] },
+    ])
+    // 有到步骤的无条件出边时才提供「继续」。
+    const openFacts = graphFacts({ ...DOC, edges: [...DOC.edges, edge('review', 'report')] })
+    expect(openFailureDecisions(failed, openFacts)).toEqual([
+      { node: 'review', round: 1, choices: ['continue', 'retry', 'stop'] },
+    ])
+    expect(continuedFailure(failed, 'review')).toBe(false)
+
+    const bad = initial() as unknown as Record<string, unknown>
+    bad.log = [
+      { at: T, node: 'review', event: 'decision', round: 1 },
+      { at: T, node: 'review', event: 'decision', round: 1, choice: 'skip' },
+      { at: T, node: 'review', event: 'start', round: 1, choice: 'retry' },
+      { at: T, node: 'review', event: 'decision', round: 1, choice: 'retry' },
+    ]
+    expect(paths(bad)).toEqual(['log[0].choice', 'log[1].choice', 'log[2].choice'])
+
+    const continued = initial()
+    continued.nodes.review = {
+      status: 'failed',
+      round: 1,
+      startedAt: T,
+      finishedAt: T,
+      error: '红',
+    }
+    continued.log = [{ at: T, node: 'review', event: 'decision', round: 1, choice: 'continue' }]
+    expect(paths(continued)).toEqual([])
+    expect(openFailureDecisions(continued, FACTS)).toEqual([])
+    expect(continuedFailure(continued, 'review')).toBe(true)
   })
 
   it('步骤缺失、多余与仅大小写不一致', () => {

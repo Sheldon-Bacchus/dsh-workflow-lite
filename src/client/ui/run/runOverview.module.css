@@ -64,3 +64,40 @@
   field-sizing: content;
   resize: none;
 }
+
+/* 失败步骤的决策条：等用户选「继续 / 重试 / 停止」。 */
+.decision {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--wl-line);
+  border-radius: 8px;
+  background: var(--wl-fill);
+}
+
+.decision + .decision {
+  margin-top: 8px;
+}
+
+.decisionWhat {
+  margin: 0;
+  color: var(--wl-text);
+  font-size: var(--wl-fs-body);
+  font-weight: 600;
+}
+
+.decisionError {
+  margin: 0;
+  color: var(--wl-text-2);
+  font-size: var(--wl-fs-micro);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.decisionActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

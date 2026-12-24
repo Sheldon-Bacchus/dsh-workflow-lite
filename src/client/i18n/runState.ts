@@ -40,7 +40,9 @@ export const zh = {
     '开着：保存后把改动发给模型，让它按新的接着做。\n关掉：只保存，不打扰模型；它下次读状态文件或重新拿计划时才会看到。',
   'run.savedSilent': '已保存，没有通知模型',
   'run.savedNotified': '已保存，模型收到了这次改动',
-  'run.savedPending': '已保存；会话现在没在运行，模型下次活动时会收到这次改动',
+  'run.savedPending': '已保存；模型下次调用工具时会看到这次改动',
+  'run.savedNoSession':
+    '已保存；这个实例没有可通知的会话，模型重新读取状态文件时才能看到这次改动。',
   'run.saveConflict': '有字段在你改的同时被模型改了，先处理冲突再保存',
   'run.savedQuiet': '已保存（只改了布局或描述，不用告诉模型）',
   'run.freshStep': '新加的步骤，保存之后开始记它的状态',
@@ -115,8 +117,9 @@ export const en: Record<keyof typeof zh, string> = {
     'On: after saving, the changes are sent to the model so it continues with them.\nOff: just save without interrupting the model; it sees the changes next time it reads the state file or fetches the plan.',
   'run.savedSilent': 'Saved; the model was not notified',
   'run.savedNotified': 'Saved; the model got the changes',
-  'run.savedPending':
-    'Saved; the session is not running, the model gets the changes next time it acts',
+  'run.savedPending': 'Saved; the model will see the changes on its next tool call',
+  'run.savedNoSession':
+    'Saved; this instance has no session to notify, so the model can only see the changes by rereading the state file.',
   'run.saveConflict': 'The model changed some of the same fields; resolve the conflicts, then save',
   'run.savedQuiet': 'Saved (layout or descriptions only; nothing to tell the model)',
   'run.freshStep': 'New step; its state is tracked once you save',

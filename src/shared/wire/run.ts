@@ -4,7 +4,7 @@
  * @module @xiaoso/dsh-workflow-lite/shared/wire/run
  */
 
-import type { InstanceSummary, InstanceView, StateEdit } from '../runState.ts'
+import type { DecisionChoice, InstanceSummary, InstanceView, StateEdit } from '../runState.ts'
 import type { InputAnswer, LineFilter, SessionAgent, WorkflowDocument } from '../types.ts'
 
 // ── 工作流实例 ─────────────────────
@@ -71,13 +71,46 @@ export interface RunSaveRequest {
   graph?: { base: string; document: WorkflowDocument }
 }
 export interface RunSaveResponse {
-  /** 通知送到模型了没有；没送到时模型下次调用工具会收到。 */
+  /** 通知送到模型了没有；没送到时看 `noticeTo`。 */
   notified: boolean
+  /**
+   * 没通知到模型、但通知已经暂存时：暂存给哪个会话（模型在该会话下次调用工具时带出）。
+   * 缺省且 `notified` 为 false：没有可交的会话，通知只在状态文件里，模型重新读状态文件才看得到。
+   */
+  noticeTo?: string
   mtime: number
   /** 改了图时：新图的 planId。 */
   planId?: string
   /** 没有通知模型：只改了不进计划的东西（挪卡片、描述），或者用户选了不通知。 */
   quiet?: true
+}
+
+/**
+ * `run/decide`：用户在画布上对一次步骤失败的决定。插件记一条 `decision` 流水、按选择改状态、
+ * 校验后原子写入再通知模型；同一个决定重复提交是幂等的。
+ */
+export interface RunDecideRequest {
+  id: string
+  session?: string
+  decision: {
+    node: string
+    round: number
+    choice: DecisionChoice
+    /** 用户的说明或原话（进流水；可选）。 */
+    note?: string
+  }
+}
+export interface RunDecideResponse {
+  /** 通知送到模型了没有；没送到时看 `noticeTo`。 */
+  notified: boolean
+  /**
+   * 没通知到模型、但通知已经暂存时：暂存给哪个会话（模型在该会话下次调用工具时带出）。
+   * 缺省且 `notified` 为 false：没有可交的会话，通知只在状态文件里，模型重新读状态文件才看得到。
+   */
+  noticeTo?: string
+  mtime: number
+  /** 同一个决定之前已经记过我：什么都没改，也没有再通知。 */
+  replayed?: true
 }
 
 /** `run/delete`：删实例记录与快照；`withState` 为真时连状态文件一起删。 */

@@ -176,6 +176,14 @@ describe('产出历史版本', () => {
     await step(id, 'draft', 'running')
     await writeFile(join(out, 'notes.md'), '写了一半')
     await step(id, 'draft', 'failed')
+    // 失败后先等用户决定：用户选择继续，才往下走。
+    const decided = record(
+      await run(
+        { action: 'state', instance: id, decision: { node: 'draft', choice: 'continue' } },
+        exec(),
+      ),
+    )
+    if (decided.error !== undefined) throw new Error(JSON.stringify(decided.error))
     await step(id, 'fix', 'running')
     await step(id, 'fix', 'done') // 未改不另存
 

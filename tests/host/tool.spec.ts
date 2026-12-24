@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { parameterSchemaSpecToJsonSchema, validateArgs } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { RunService } from '../../src/host/runs/service.ts'
 import { deleteMemory, readMemoryMeta } from '../../src/host/store/memories.ts'
 import {
   createRepository,
@@ -44,6 +45,55 @@ beforeEach(async () => {
     repository,
     dataDir: () => dataDir,
     maxResultBytes: () => 262_144,
+  })
+})
+
+describe('workflow_lite —— 用户决定通知随工具返回（超限时不能先吞再丢）', () => {
+  it('带通知会超限：返回超限错误且通知保留；空间够时一次带出并清空', async () => {
+    const plain = await run({ action: 'list' })
+    const baseLen = JSON.stringify(plain).length
+    let cap = baseLen + 8
+    let pending = true
+    let takes = 0
+    const notices = ['用户对 review 的决定：重试（这条通知比较长，加上就会超过上限，不能丢）']
+    const fakeRuns = {
+      hasPendingNotices: async (): Promise<boolean> => pending,
+      takeNotices: async (
+        _session: string | undefined,
+        fits?: (texts: readonly string[]) => boolean,
+      ): Promise<string[]> => {
+        if (!pending) return []
+        if (fits !== undefined && !fits(notices)) return []
+        pending = false
+        takes += 1
+        return notices
+      },
+    } as unknown as RunService
+    const handler = createWorkflowLiteHandler({
+      repository,
+      dataDir: () => dataDir,
+      maxResultBytes: () => cap,
+      runs: fakeRuns,
+    })
+    const exec2: ToolExecView = { agent: { session: { header: { id: 'session-1' } } } }
+
+    const over = await handler({ action: 'list' }, exec2)
+    expect(errorCode(over)).toBe('invalid_args')
+    expect(String(record(record(over).error).message)).toContain('超过上限')
+    expect(pending).toBe(true)
+    expect(takes).toBe(0)
+
+    cap = 1
+    expect(errorCode(await handler({ action: 'list' }, exec2))).toBe('invalid_args')
+    expect(pending).toBe(true)
+    expect(takes).toBe(0)
+
+    cap = baseLen + 200
+    const carried = await handler({ action: 'list' }, exec2)
+    expect(record(carried).userNotices).toEqual(notices)
+    expect(pending).toBe(false)
+    expect(takes).toBe(1)
+    expect(record(await handler({ action: 'list' }, exec2)).userNotices).toBeUndefined()
   })
 })
 

@@ -16,7 +16,12 @@
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { isWorkflowId } from '../../shared/naming.ts'
-import { type InstanceRecord, originSummary, readOrigin } from '../../shared/runState.ts'
+import {
+  type InstanceRecord,
+  originSummary,
+  type PendingNotice,
+  readOrigin,
+} from '../../shared/runState.ts'
 import { EXECUTION_MODES } from '../../shared/types.ts'
 import { ensureDir, readFileText, renamePath, writeFileAtomic } from '../store/atomic.ts'
 
@@ -111,6 +116,8 @@ function readRecord(raw: unknown): InstanceRecord | null {
   ) {
     return null
   }
+  const session = typeof raw.session === 'string' ? raw.session : undefined
+  const pendingNotices = readPendingNotices(raw, session)
   return {
     id,
     workflow,
@@ -120,11 +127,33 @@ function readRecord(raw: unknown): InstanceRecord | null {
     ...(typeof raw.goal === 'string' ? { goal: raw.goal } : {}),
     ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}),
     ...(typeof statePath === 'string' ? { statePath } : {}),
-    ...(typeof raw.session === 'string' ? { session: raw.session } : {}),
+    ...(session === undefined ? {} : { session }),
     createdAt,
     ...(origin === undefined ? {} : { origin: originSummary(origin) }),
-    ...(typeof raw.pendingNotice === 'string' ? { pendingNotice: raw.pendingNotice } : {}),
+    ...(pendingNotices.length === 0 ? {} : { pendingNotices }),
   }
+}
+
+/**
+ * 读待交通知：新格式 `pendingNotices: [{ to, text }]`；旧索引的 `pendingNotice: string`
+ * 没有收件会话，按记录的 `session` 归给它（没有归属会话的旧字符串本来也永远取不到，丢掉）。
+ */
+function readPendingNotices(
+  raw: Record<string, unknown>,
+  session: string | undefined,
+): PendingNotice[] {
+  const notices: PendingNotice[] = []
+  if (Array.isArray(raw.pendingNotices)) {
+    for (const item of raw.pendingNotices) {
+      if (!isRecord(item)) continue
+      if (typeof item.to !== 'string' || item.to === '' || typeof item.text !== 'string') continue
+      notices.push({ to: item.to, text: item.text })
+    }
+  }
+  if (notices.length === 0 && typeof raw.pendingNotice === 'string' && session !== undefined) {
+    notices.push({ to: session, text: raw.pendingNotice })
+  }
+  return notices
 }
 
 function parseIndex(text: string): InstanceIndex | null {

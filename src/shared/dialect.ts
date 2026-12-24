@@ -155,9 +155,10 @@ export function dshRunStateLines(facts: Pick<RunStateFacts, 'instance' | 'solo'>
       facts.solo,
     ),
     '- **什么时候记**：开始执行时整体 `status: running`；派发一个步骤之前把它改成 `running`；它做完改成 `done`（带 `summary`、实际写出的 `outputs`（照计划里给的路径写），有条件出边的带 `verdict`）或 `failed`（带 `error`）；分支没走到的改成 `skipped`；要等用户回答时改成 `waiting` 并在 `note` 写等什么；全部走完整体 `status: done`。同一批次并行派出的几个步骤可以一次改。',
+    '- **步骤失败**：记成 `failed` 后插件会自动把整体停在 `waiting` 并在返回的 `pendingDecisions` 里列出它（有它时 `next` 为空）——先问用户，拿到答复后用 `decision` 提交 `continue`（下游接着做、这一步保留 failed）/ `retry`（这一步重做一轮）/ `stop`（整体 cancelled）；同一个决定重复提交不会重复生效。',
     `- 例：\`{"action":"state","instance":"${id}","nodes":[{"id":"scan","status":"done","summary":"找到 3 处问题"}]}\``,
     `- **核对位置**：\`state\` 每次都回 \`last\`（最后执行的步骤）和 \`next\`（接下来该做的步骤，带第几轮）——插件按图、判定和流水推出来，循环回到哪一步、第几轮都算好了；用户指定了下一步时（reason 是 \`pinned\`）先做指定的。你要做的和 \`next\` 对不上时，先停下核对。`,
-    `- **中断后继续**：调用 \`resume\`（instance=${id}）拿回计划和进度，**照进度里的 \`next\` 接着做**（\`hint\` 是一句话的说明），不要按清单顺序找第一个没完成的步骤——循环里每步都做过、都是 \`done\`，那样会跳出环。停在 \`running\` 的步骤视为被打断，重做这一轮。`,
+    `- **中断后继续**：调用 \`resume\`（instance=${id}）拿回计划和进度，**照进度里的 \`next\` 接着做**（\`hint\` 是一句话的说明；有 \`pendingDecisions\` 时先按上面「步骤失败」问用户并提交决定），不要按清单顺序找第一个没完成的步骤——循环里每步都做过、都是 \`done\`，那样会跳出环。停在 \`running\` 的步骤视为被打断，重做这一轮。`,
     '- **用户改了状态**：会收到一条「用户修改了运行状态」的通知，列出改了什么。照最新的状态调整：改回 `pending` 的步骤要重新执行，`skipped` 的不再执行，整体是 `waiting` 就停下来问用户、`cancelled` 就结束。',
     '- 字段的完整含义与更多例子在 skill `workflow-run-state` 里，拿不准时去读。',
   ]
@@ -354,9 +355,10 @@ export function portableRunStateLines(facts: RunStateFacts): string[] {
     '- **字段**：',
     `  - 整体 ${code('status')}：${code('pending')} / ${code('running')} / ${code('waiting')} / ${code('done')} / ${code('failed')} / ${code('cancelled')}；${code('note')} 在 ${code('waiting')} 时写等什么，${code('failed')} / ${code('cancelled')} 时写原因；${code('updatedAt')} 是最后一次改动的时间（ISO 8601，带时区）。`,
     `  - 每个步骤：${code('status')}（${code('pending')} / ${code('running')} / ${code('waiting')} / ${code('done')} / ${code('failed')} / ${code('skipped')}）、${code('round')}（第几轮，从 1 起，循环每回到这一步加 1）、${code('verdict')}（有条件出边的步骤做完必填，取「分支」里列出的值）、${code('summary')}（一两句结论，别贴原文）、${code('outputs')}（这一轮实际写出的文件，照任务描述里的路径写）、${code('error')}（${code('failed')} 时写原因）。`,
-    `  - ${code('log')}：流水，只往末尾加，不删不改。每次改状态加一条 ${code('{ at, node, event, round, verdict }')}，${code('event')} 取 ${code('start')} / ${code('done')} / ${code('failed')} / ${code('waiting')} / ${code('skipped')} / ${code('note')}；整次执行的事件不写 ${code('node')}。`,
+    `  - ${code('log')}：流水，只往末尾加，不删不改。每次改状态加一条 ${code('{ at, node, event, round, verdict }')}，${code('event')} 取 ${code('start')} / ${code('done')} / ${code('failed')} / ${code('waiting')} / ${code('skipped')} / ${code('note')}；整次执行的事件不写 ${code('node')}。用户对失败步骤的决定另记一条 ${code('event: decision')}，带 ${code('node')}、${code('round')}、${code('choice')}（${code('continue')} / ${code('retry')} / ${code('stop')}）；同一个决定不要重复记。`,
     `- **什么时候改**：开始执行时整体改成 ${code('running')}；派发一个步骤之前把它改成 ${code('running')}（写上 ${code('round')}）；它做完改成 ${code('done')}，写 ${code('summary')}、${code('outputs')}，有条件出边的写 ${code('verdict')}，失败改成 ${code('failed')} 写 ${code('error')}；分支没走到的改成 ${code('skipped')}；要等用户回答时改成 ${code('waiting')} 并在 ${code('note')} 写等什么；全部走完整体改成 ${code('done')}。每次改都更新 ${code('updatedAt')}、加一条 ${code('log')}。`,
-    `- **中断后接着做**：读这份文件，从流水最后几条和各步骤的 ${code('verdict')} 按「流程」推下一步：停在 ${code('running')} 的步骤视为被打断，重做这一轮；做完的步骤按它的 ${code('verdict')} 走对应的分支。不要按步骤顺序找第一个没做完的——循环里每步都做过、都是 ${code('done')}，那样会跳出环。`,
+    `- **步骤失败**：先把整体改成 ${code('waiting')}、${code('note')} 写清哪一步失败、问用户怎么办，别往下做。用户决定后记一条 ${code('decision')} 流水再改状态：${code('continue')} 保留这一步 ${code('failed')}、下游照着走；${code('retry')} 把这一步改回 ${code('pending')}（下一轮从 ${code('round')} + 1 起）并整体改回 ${code('running')}；${code('stop')} 整体改成 ${code('cancelled')}。还有别的失败步骤没决定就继续等。`,
+    `- **中断后接着做**：读这份文件，从流水最后几条和各步骤的 ${code('verdict')} 按「流程」推下一步：停在 ${code('running')} 的步骤视为被打断，重做这一轮；做完的步骤按它的 ${code('verdict')} 走对应的分支；失败的步骤看它这一轮的流水里有没有 ${code('decision')}——没有就先问用户，别往下做。不要按步骤顺序找第一个没做完的——循环里每步都做过、都是 ${code('done')}，那样会跳出环。`,
     `- **用户改了这份文件**：以文件里最新的内容为准——改回 ${code('pending')} 的步骤重新执行，${code('skipped')} 的不再执行，整体是 ${code('waiting')} 就停下来问用户、${code('cancelled')} 就结束。`,
   ]
 }

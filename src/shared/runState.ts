@@ -43,6 +43,17 @@ export type RunStatus = (typeof RUN_STATUSES)[number]
 export const NODE_STATUSES = ['pending', 'running', 'waiting', 'done', 'failed', 'skipped'] as const
 export type NodeStatus = (typeof NODE_STATUSES)[number]
 
+/** 步骤失败了、用户还没决定怎么办时，可以选的处理。 */
+export const DECISION_CHOICES = ['continue', 'retry', 'stop'] as const
+export type DecisionChoice = (typeof DECISION_CHOICES)[number]
+
+/** 给用户看的说法。 */
+export const DECISION_LABELS: Record<DecisionChoice, string> = {
+  continue: '继续',
+  retry: '重试',
+  stop: '停止',
+}
+
 /** 流水里的事件。 */
 export const LOG_EVENTS = [
   'start',
@@ -54,6 +65,7 @@ export const LOG_EVENTS = [
   'transfer',
   'edit',
   'next',
+  'decision',
   'note',
 ] as const
 export type LogEvent = (typeof LOG_EVENTS)[number]
@@ -83,6 +95,8 @@ export interface RunLogEntry {
   event: LogEvent
   round?: number
   verdict?: string
+  /** `event: decision` 时：用户选了怎么办。 */
+  choice?: DecisionChoice
   detail?: string
   /** `user` = 用户在画布上改的（插件写入）；省略 = 主 agent。 */
   by?: 'user'
@@ -110,6 +124,72 @@ export interface RunState {
   log: RunLogEntry[]
 }
 
+/** 失败的步骤等用户决定怎么办：继续下游 / 重试这一步 / 停止整体。 */
+export interface FailureDecision {
+  node: string
+  round: number
+  choices: readonly DecisionChoice[]
+}
+
+/**
+ * 结构上还没决定的失败：步骤是 failed，当前这一轮还没有 `decision` 流水。
+ * 决定记在流水里（`event: decision` + `choice`），不另设字段——看状态和流水就能算出来。
+ * 不看整体状态：写状态时用它判断「这个写入是否造成/涉及待决定失败」（需要拦截或自动停下）。
+ * 给界面、游标和决策入口用时走 {@link pendingFailureDecisions}（只在待决定态成立）。
+ * 给了图事实时，「继续」只在步骤有无条件出边时提供（否则选了也无路可走）；
+ * 没有图事实（图快照缺失）时同样不给「继续」：确认不了有出边，就按没有处理。
+ */
+export function openFailureDecisions(
+  state: Pick<RunState, 'nodes' | 'log'>,
+  facts?: Pick<RunGraphFacts, 'open'>,
+): FailureDecision[] {
+  const decided = new Set<string>()
+  for (const entry of state.log) {
+    if (entry.event !== 'decision' || entry.node === undefined || entry.round === undefined)
+      continue
+    decided.add(`${entry.node}\u0000${entry.round}`)
+  }
+  const pending: FailureDecision[] = []
+  for (const [id, node] of Object.entries(state.nodes)) {
+    if (node.status !== 'failed' || node.round === undefined) continue
+    if (decided.has(`${id}\u0000${node.round}`)) continue
+    const choices = DECISION_CHOICES.filter(
+      (choice) => choice !== 'continue' || facts?.open.includes(id) === true,
+    )
+    pending.push({ node: id, round: node.round, choices })
+  }
+  return pending
+}
+
+/** 整体此刻是否处于「等用户决定失败」的状态：waiting，或旧版本遗留的 failed。 */
+export function isPendingDecisionState(state: { status?: RunStatus }): boolean {
+  return state.status === 'waiting' || state.status === 'failed'
+}
+
+/**
+ * 待用户决定的失败：只在整体 waiting（或历史 failed）时成立。
+ * done / cancelled 等终态里遗留的 failed 不算待决定（历史兼容）。
+ */
+export function pendingFailureDecisions(
+  state: Pick<RunState, 'nodes' | 'log'> & { status?: RunStatus },
+  facts?: Pick<RunGraphFacts, 'open'>,
+): FailureDecision[] {
+  return isPendingDecisionState(state) ? openFailureDecisions(state, facts) : []
+}
+
+/** 用户选过「继续」的失败步骤：它保持 failed，但下游照走。 */
+export function continuedFailure(state: Pick<RunState, 'nodes' | 'log'>, id: string): boolean {
+  const node = state.nodes[id]
+  if (node?.status !== 'failed' || node.round === undefined) return false
+  return state.log.some(
+    (entry) =>
+      entry.event === 'decision' &&
+      entry.node === id &&
+      entry.round === node.round &&
+      entry.choice === 'continue',
+  )
+}
+
 /** 身份字段：插件写，模型不改。 */
 export const IDENTITY_KEYS = ['version', 'instance', 'workflow', 'plan', 'graph', 'mode'] as const
 
@@ -134,7 +214,7 @@ const NODE_KEYS = [
   'outputs',
   'error',
 ] as const
-const LOG_KEYS = ['at', 'node', 'event', 'round', 'verdict', 'detail', 'by'] as const
+const LOG_KEYS = ['at', 'node', 'event', 'round', 'verdict', 'choice', 'detail', 'by'] as const
 
 // ─────────────────────────────────────────────────────────────
 // 从图快照取校验要用的事实
@@ -146,19 +226,25 @@ export interface RunGraphFacts {
   steps: string[]
   /** 步骤 id → 它出边（到步骤的）`when` 的取值；没有条件出边的不在表里。 */
   verdicts: Record<string, string[]>
+  /** 有无条件出边（到步骤）的步骤：失败后选「继续」才走得下去。 */
+  open: string[]
 }
 
 export function graphFacts(document: WorkflowDocument): RunGraphFacts {
   const steps = document.nodes.filter(isStep).map((node) => node.id)
   const verdicts: Record<string, string[]> = {}
+  const open: string[] = []
   for (const edge of flowEdges(document)) {
     const when = edgeWhen(edge)
-    if (when === undefined) continue
+    if (when === undefined) {
+      if (!open.includes(edge.source)) open.push(edge.source)
+      continue
+    }
     const list = verdicts[edge.source] ?? []
     if (!list.includes(when)) list.push(when)
     verdicts[edge.source] = list
   }
-  return { steps, verdicts }
+  return { steps, verdicts, open }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -457,6 +543,21 @@ function checkLog(
   }
   const verdict = raw.verdict === undefined ? undefined : scalarText(raw.verdict)
   if (raw.verdict !== undefined && verdict === undefined) issue(`${path}.verdict`, '必须是文字')
+  const choice =
+    raw.choice === undefined
+      ? undefined
+      : DECISION_CHOICES.find((candidate) => candidate === raw.choice)
+  if (raw.choice !== undefined && choice === undefined) {
+    issue(`${path}.choice`, `不认识；${choices(DECISION_CHOICES)}`)
+  }
+  if (event === 'decision') {
+    if (node === undefined) issue(`${path}.node`, '决策要写 node（哪一步的失败）')
+    if (raw.round === undefined) issue(`${path}.round`, '决策要写 round（第几轮的失败）')
+    if (raw.choice === undefined)
+      issue(`${path}.choice`, `决策要写 choice；${choices(DECISION_CHOICES)}`)
+  } else if (raw.choice !== undefined) {
+    issue(`${path}.choice`, '只有 decision 事件带 choice')
+  }
   if (raw.detail !== undefined && typeof raw.detail !== 'string')
     issue(`${path}.detail`, '必须是文字')
   if (raw.by !== undefined && raw.by !== 'user') {
@@ -469,6 +570,7 @@ function checkLog(
     event,
     ...(typeof raw.round === 'number' ? { round: raw.round } : {}),
     ...(verdict === undefined ? {} : { verdict }),
+    ...(choice === undefined ? {} : { choice }),
     ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
     ...(raw.by === 'user' ? { by: 'user' as const } : {}),
   }
@@ -690,8 +792,19 @@ export interface InstanceRecord {
   createdAt: number
   /** 它是怎么来的；早先建的实例没有。 */
   origin?: InstanceOrigin
-  /** 用户改了状态、但当时没能通知到模型时暂存的通知正文；交付后删掉。 */
-  pendingNotice?: string
+  /** 用户改了状态或做了决定、但当时没能通知到模型时暂存的通知；交给模型后删掉。 */
+  pendingNotices?: PendingNotice[]
+}
+
+/**
+ * 一条没送到模型的通知。`to` 是下次调用工具时要交给的会话：决定/改动发生时按当时的归属定下，
+ * 不随实例后来换会话而改变，也不依赖调用方传的 session。
+ */
+export interface PendingNotice {
+  /** 收件会话（模型在这个会话里下次调用工具时随结果带出）。 */
+  to: string
+  /** 通知正文。 */
+  text: string
 }
 
 /** 列表里的一项：索引记录 + 现读的状态摘要。 */

@@ -11,12 +11,15 @@ import { affectsPlan, describeGraphChange, graphChanges } from '../../shared/gra
 import { writeDocument } from '../../shared/model.ts'
 import { runCursor } from '../../shared/runCursor.ts'
 import {
+  DECISION_LABELS,
   type EditValue,
   editablePath,
   graphFacts,
   type InstanceRecord,
   isoNow,
   type LogEvent,
+  type PendingNotice,
+  pendingFailureDecisions,
   type RunState,
   type StateEdit,
   validateRunState,
@@ -28,17 +31,41 @@ import { readFileText, writeFileAtomic } from '../store/atomic.ts'
 import type { Outcome } from '../store/repoResult.ts'
 import { cursorHint, describeEdits, describeField, groupEdits } from './prompts.ts'
 import { fail, type RunCore } from './runCore.ts'
+import { type DecisionPatch, failureNote } from './runProgress.ts'
 import { isInstanceId, snapshotFile } from './store.ts'
 
 /** 保存用户改动的结果。 */
 export interface SaveResult {
   /** 通知送到模型了没有；没送到时存进索引，模型下次调用工具时附上。 */
   notified: boolean
+  /**
+   * 没通知到模型、但通知已经暂存时：暂存给哪个会话（模型在该会话下次调用工具时带出）。
+   * 缺省且 `notified` 为 false：没有可交的会话，通知只在状态文件里，模型重新读状态文件才看得到。
+   */
+  noticeTo?: string
   mtime: number
   /** 改了图时：新图的 planId。 */
   planId?: string
   /** 没有通知模型：只改了不进计划的东西（挪卡片、描述），或者用户选了不通知。 */
   quiet?: true
+}
+
+/** 用户在画布上对一个失败步骤的决定（`run/decide`）。 */
+export interface DecideResult {
+  notified: boolean
+  /**
+   * 没通知到模型、但通知已经暂存时：暂存给哪个会话（模型在该会话下次调用工具时带出）。
+   * 缺省且 `notified` 为 false：没有可交的会话，通知只在状态文件里，模型重新读状态文件才看得到。
+   */
+  noticeTo?: string
+  mtime: number
+  replayed?: true
+}
+
+/** 通知模型的结果：送到了，或者暂存给谁了，或者没处可交。 */
+interface NoticeDelivery {
+  notified: boolean
+  noticeTo?: string
 }
 
 /** 用户在实例视图里改的图：改之前那版的 planId（核对有没有被别处改过）+ 改完的整张图。 */
@@ -111,6 +138,246 @@ export class RunEdits {
     })
   }
 
+  /**
+   * 用户在画布上对一次步骤失败的决定：继续 / 重试 / 停止。和模型的 `state` 决策同一套口径
+   * （记 `decision` 流水、按选择改状态，整体该等待就等待、该接着跑就接着跑），但在这里直接落盘并通知模型。
+   * 同一个决定重复提交是幂等的（不再改、不再通知）；对不上当前的失败就是 `conflict`。
+   */
+  async decide(
+    id: string,
+    session: string | undefined,
+    decision: DecisionPatch,
+  ): Promise<Outcome<DecideResult>> {
+    return this.core.serial(id, async () => {
+      if (!isInstanceId(id)) return fail<DecideResult>('invalid_args', `实例 id 不合法：${id}`)
+      const index = await this.core.store.read()
+      const record = index.instances.find((candidate) => candidate.id === id)
+      if (record === undefined) return fail<DecideResult>('not_found', `实例 ${id} 不存在`)
+      return this.decideNow(record, session, decision)
+    })
+  }
+
+  private async decideNow(
+    record: InstanceRecord,
+    session: string | undefined,
+    decision: DecisionPatch,
+  ): Promise<Outcome<DecideResult>> {
+    const statePath = record.statePath
+    if (statePath === undefined) {
+      return fail('invalid_args', `实例 ${record.id} 不记运行状态，没有可决定的失败`)
+    }
+    const document = await this.core.snapshot(record)
+    const text = await readFileText(statePath)
+    if (text === null) return fail('not_found', `状态文件不在了：${statePath}`)
+    const doc = parseDocument(text)
+    if (doc.errors.length > 0) {
+      return fail('blocked', '状态文件现在的 YAML 写法有误，先等模型修好再改', {
+        issues: doc.errors.map((error) => error.message),
+      })
+    }
+    const facts = document === null ? undefined : graphFacts(document)
+    const identity = { instance: record.id, workflow: record.workflow, plan: record.planId }
+    const current = validateRunState(doc.toJS(), facts, identity)
+    if (current.state === null) {
+      return fail('blocked', '状态文件现在不合法，先等模型修好再改', { issues: current.issues })
+    }
+    const state = current.state
+    const mtimeOf = async (): Promise<number> => (await stat(statePath)).mtimeMs
+    const previous = state.log.find(
+      (entry) =>
+        entry.event === 'decision' &&
+        entry.node === decision.node &&
+        entry.round === decision.round,
+    )
+    if (previous !== undefined) {
+      if (previous.choice === decision.choice) {
+        return { ok: true, result: { notified: false, mtime: await mtimeOf(), replayed: true } }
+      }
+      return fail(
+        'conflict',
+        `步骤 ${decision.node} 第 ${decision.round} 轮的决策已经记成 ${String(previous.choice)}，不能改成 ${decision.choice}；用户改了主意，就按新的意思改步骤状态`,
+      )
+    }
+    if (state.status !== 'waiting' && state.status !== 'failed') {
+      return fail(
+        'conflict',
+        state.status === 'cancelled'
+          ? '整体已经 cancelled，没有待决定的失败'
+          : `整体状态是 ${state.status}，没有待决定的失败`,
+      )
+    }
+    const node = state.nodes[decision.node]
+    if (node === undefined) {
+      return fail('invalid_args', `没有步骤 ${decision.node} 的运行状态，不能提交决策`)
+    }
+    if (node.status !== 'failed' || node.round !== decision.round) {
+      return fail(
+        'conflict',
+        `步骤 ${decision.node} 第 ${decision.round} 轮没有待决定的失败（当前 ${node.status}${node.round === undefined ? '' : `，第 ${node.round} 轮`}）`,
+      )
+    }
+    const before = pendingFailureDecisions(state, facts)
+    const target = before.find(
+      (item) => item.node === decision.node && item.round === decision.round,
+    )
+    if (target === undefined) {
+      return fail(
+        'conflict',
+        `步骤 ${decision.node} 第 ${decision.round} 轮没有待决定的失败（可能已经决定过）`,
+      )
+    }
+    if (!target.choices.includes(decision.choice)) {
+      const choices = target.choices.map((choice) => DECISION_LABELS[choice]).join(' / ')
+      return fail(
+        'conflict',
+        decision.choice === 'continue'
+          ? facts === undefined
+            ? `图快照缺失，无法确认步骤 ${decision.node} 有没有可走的无条件出边，「继续」不可用；只能选：${choices}`
+            : `步骤 ${decision.node} 没有可走的无条件出边，「继续」不可用；只能选：${choices}`
+          : `步骤 ${decision.node} 第 ${decision.round} 轮不能选 ${DECISION_LABELS[decision.choice]}；可选：${choices}`,
+      )
+    }
+    const autoNote = before.length > 0 ? failureNote(before) : undefined
+    const now = isoNow()
+    const detail = decision.note?.trim()
+    const entry = {
+      at: now,
+      node: decision.node,
+      event: 'decision',
+      round: decision.round,
+      choice: decision.choice,
+      ...(detail === undefined || detail === '' ? {} : { detail }),
+      by: 'user' as const,
+    }
+    const logNode = doc.getIn(['log'], true)
+    if (isSeq(logNode)) {
+      logNode.flow = false
+      logNode.add(doc.createNode(entry))
+    } else {
+      doc.setIn(['log'], [entry])
+    }
+
+    if (decision.choice === 'retry') {
+      doc.setIn(['nodes', decision.node, 'status'], 'pending')
+      for (const key of ['finishedAt', 'verdict', 'error', 'summary', 'outputs']) {
+        doc.deleteIn(['nodes', decision.node, key])
+      }
+    }
+    doc.setIn(['updatedAt'], now)
+
+    if (decision.choice === 'stop') {
+      doc.setIn(['status'], 'cancelled')
+      doc.deleteIn(['note'])
+      doc.deleteIn(['next'])
+    } else {
+      const after = validateRunState(doc.toJS(), facts, identity).state
+      if (after === null) {
+        return fail('blocked', '改完的状态不合法，没有保存')
+      }
+      const pending = pendingFailureDecisions(after, facts)
+      if (pending.length > 0) {
+        doc.setIn(['status'], 'waiting')
+        if (
+          state.note === undefined ||
+          state.note.trim() === '' ||
+          (autoNote !== undefined && state.note === autoNote)
+        ) {
+          doc.setIn(['note'], failureNote(pending))
+        }
+      } else {
+        const waiting = Object.values(after.nodes).some((item) => item.status === 'waiting')
+        if (waiting) {
+          if (state.status !== 'waiting') doc.setIn(['status'], 'waiting')
+        } else if (state.status === 'waiting' || state.status === 'failed') {
+          doc.setIn(['status'], 'running')
+          doc.deleteIn(['note'])
+        }
+      }
+    }
+
+    const checked = validateRunState(doc.toJS(), facts, identity)
+    if (checked.state === null) {
+      return fail('blocked', '改完的状态不合法，没有保存', { issues: checked.issues })
+    }
+    try {
+      await writeFileAtomic(statePath, doc.toString({ lineWidth: 0 }))
+    } catch (error) {
+      return fail(
+        'io_error',
+        `写状态文件失败：${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    const mtime = await mtimeOf()
+    const delivery = await this.tellDecision(
+      record,
+      session,
+      decision,
+      checked.state,
+      document,
+      statePath,
+    )
+    return {
+      ok: true,
+      result: {
+        notified: delivery.notified,
+        ...(delivery.noticeTo === undefined ? {} : { noticeTo: delivery.noticeTo }),
+        mtime,
+      },
+    }
+  }
+
+  /**
+   * 把用户对失败步骤的决定告诉模型；送不到就暂存进索引、记下交给哪个会话（模型在该会话下次调用
+   * 工具时附上）；连归属会话都没有就不暂存，结果里也没有 `noticeTo`——模型只能自己读状态文件看到。
+   */
+  private async tellDecision(
+    record: InstanceRecord,
+    session: string | undefined,
+    decision: DecisionPatch,
+    state: RunState,
+    document: WorkflowDocument | null,
+    where: string,
+  ): Promise<NoticeDelivery> {
+    const label = DECISION_LABELS[decision.choice]
+    const summary = `用户对 ${record.workflow} 的步骤 ${decision.node} 第 ${decision.round} 轮失败选了「${label}」`
+    const position = document === null ? '' : cursorHint(runCursor(document, state), state.status)
+    const detail = decision.note?.trim()
+    const action =
+      decision.choice === 'continue'
+        ? '继续 = 该步骤保持 failed，只沿它的无条件出边往下走（条件边要等后续给出判定）。'
+        : decision.choice === 'retry'
+          ? '重试 = 该步骤已回到 pending，下一轮重做这一步（下游不动）。'
+          : '停止 = 整体已记为 cancelled：不要再开始新步骤、不要复活已失败的步骤，只等已经在途的步骤收尾。取消不会中止已经派发的子代理、工具调用或外部进程。'
+    const body = [
+      `[workflow-lite] 用户在画布上决定了失败的步骤怎么办，已写入 ${where}`,
+      `实例 ${record.id} · 工作流 ${record.workflow}`,
+      '',
+      `步骤 ${decision.node} 第 ${decision.round} 轮失败 → ${label}`,
+      ...(detail === undefined || detail === '' ? [] : [`用户的说明：${detail}`]),
+      ...(position === '' ? [] : ['', `执行位置：${position}`]),
+      '',
+      `请先重新读取状态文件，按用户的选择接着做。${action}之后照常维护状态文件。`,
+    ].join('\n')
+    const target = record.session ?? session
+    let notified = false
+    if (target !== undefined && this.core.deps.notify !== undefined) {
+      notified = await this.core.deps.notify(target, body, summary).catch(() => false)
+    }
+    if (notified) return { notified: true }
+    if (target === undefined) return { notified: false }
+    await this.parkNotice(record.id, { to: target, text: body })
+    return { notified: false, noticeTo: target }
+  }
+
+  /** 把没送到的通知暂存到实例索引里（追加，不覆盖之前的）。 */
+  private async parkNotice(instance: string, notice: PendingNotice): Promise<void> {
+    await this.core.store.update((current) => {
+      const target = current.instances.find((candidate) => candidate.id === instance)
+      if (target === undefined) return
+      target.pendingNotices = [...(target.pendingNotices ?? []), notice]
+    })
+  }
+
   private async saveNow(
     record: InstanceRecord,
     session: string | undefined,
@@ -161,7 +428,7 @@ export class RunEdits {
       await this.core.keepHistory(record, document, previous, check.state.nodes)
     const mtime = (await stat(statePath)).mtimeMs
     if (!notify) return { ok: true, result: { notified: false, mtime, quiet: true } }
-    const notified = await this.tell(record, session, {
+    const delivery = await this.tell(record, session, {
       where: statePath,
       edits,
       graph: [],
@@ -169,7 +436,14 @@ export class RunEdits {
       position:
         document === null ? '' : cursorHint(runCursor(document, check.state), check.state.status),
     })
-    return { ok: true, result: { notified, mtime } }
+    return {
+      ok: true,
+      result: {
+        notified: delivery.notified,
+        ...(delivery.noticeTo === undefined ? {} : { noticeTo: delivery.noticeTo }),
+        mtime,
+      },
+    }
   }
 
   /** 逐条核对"改前"还是文件里的值，都对上才把改动落到 YAML 上（就地改）。 */
@@ -387,8 +661,8 @@ export class RunEdits {
     await this.core.planOf(updated, next, record.cwd).catch(() => undefined)
     const mtime = record.statePath === undefined ? 0 : (await stat(record.statePath)).mtimeMs
     const quiet = !notify || (graphLines.length === 0 && edits.length === 0)
-    const notified = quiet
-      ? false
+    const delivery: NoticeDelivery = quiet
+      ? { notified: false }
       : await this.tell(updated, session, {
           ...(record.statePath === undefined ? {} : { where: record.statePath }),
           edits,
@@ -398,13 +672,19 @@ export class RunEdits {
         })
     return {
       ok: true,
-      result: { notified, mtime, planId, ...(quiet ? { quiet: true as const } : {}) },
+      result: {
+        notified: delivery.notified,
+        ...(delivery.noticeTo === undefined ? {} : { noticeTo: delivery.noticeTo }),
+        mtime,
+        planId,
+        ...(quiet ? { quiet: true as const } : {}),
+      },
     }
   }
 
   /**
    * 把用户的改动告诉模型：会话在跑就排进下一步、空闲就开一轮；送不到（会话的 agent 不在）就暂存进索引，
-   * 模型下次调用工具时附上。送到了回 `true`。
+   * 模型下次调用工具时附上（并记下交给哪个会话）。送到了回 `{ notified: true }`。
    */
   private async tell(
     record: InstanceRecord,
@@ -418,7 +698,7 @@ export class RunEdits {
       note: string | undefined
       position: string
     },
-  ): Promise<boolean> {
+  ): Promise<NoticeDelivery> {
     const lines = describeEdits(change.edits)
     const graphLines = change.graph.map((line) => `- ${line}`)
     const what = graphLines.length === 0 ? '运行状态' : lines.length === 0 ? '图' : '图与运行状态'
@@ -449,41 +729,53 @@ export class RunEdits {
       '',
       ask,
     ].join('\n')
-    const owner = record.session ?? session
+    const target = record.session ?? session
     let notified = false
-    if (owner !== undefined && this.core.deps.notify !== undefined) {
-      notified = await this.core.deps.notify(owner, body, summary).catch(() => false)
+    if (target !== undefined && this.core.deps.notify !== undefined) {
+      notified = await this.core.deps.notify(target, body, summary).catch(() => false)
     }
-    if (!notified) {
-      await this.core.store.update((current) => {
-        const target = current.instances.find((candidate) => candidate.id === record.id)
-        if (target === undefined) return
-        target.pendingNotice =
-          target.pendingNotice === undefined ? body : `${target.pendingNotice}\n\n${body}`
-      })
-    }
-    return notified
+    if (notified) return { notified: true }
+    if (target === undefined) return { notified: false }
+    await this.parkNotice(record.id, { to: target, text: body })
+    return { notified: false, noticeTo: target }
   }
 
-  /** 取走这个会话名下所有没送到的通知（模型调用工具时附在返回值里）。 */
-  async takeNotices(session: string | undefined): Promise<string[]> {
-    if (session === undefined) return []
+  /** 这个会话名下有没有没送到的通知（不取走）。 */
+  async hasPendingNotices(session: string | undefined): Promise<boolean> {
+    if (session === undefined) return false
     const peek = await this.core.store.read()
-    if (
-      !peek.instances.some(
-        (record) => record.session === session && record.pendingNotice !== undefined,
-      )
-    ) {
-      return []
-    }
+    return peek.instances.some((record) =>
+      (record.pendingNotices ?? []).some((notice) => notice.to === session),
+    )
+  }
+
+  /**
+   * 取走通知给这个会话的所有待发通知（模型调用工具时附在返回值里）。
+   * 给了 `fits` 时先在写锁里把这些通知交给它估量：装得下才取走并清掉；装不下就一条都不动，下次再带。
+   */
+  async takeNotices(
+    session: string | undefined,
+    fits?: (notices: readonly string[]) => boolean,
+  ): Promise<string[]> {
+    if (session === undefined) return []
     return this.core.store.update((index) => {
-      const notices: string[] = []
+      const matches: { record: InstanceRecord; notice: PendingNotice }[] = []
       for (const record of index.instances) {
-        if (record.session !== session || record.pendingNotice === undefined) continue
-        notices.push(record.pendingNotice)
-        delete record.pendingNotice
+        for (const notice of record.pendingNotices ?? []) {
+          if (notice.to === session) matches.push({ record, notice })
+        }
       }
-      return notices
+      if (matches.length === 0) return []
+      const texts = matches.map((match) => match.notice.text)
+      if (fits !== undefined && !fits(texts)) return []
+      for (const { record } of matches) {
+        const list = record.pendingNotices
+        if (list === undefined) continue
+        const kept = list.filter((notice) => notice.to !== session)
+        if (kept.length === 0) delete record.pendingNotices
+        else record.pendingNotices = kept
+      }
+      return texts
     })
   }
 }
